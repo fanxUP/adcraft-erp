@@ -355,7 +355,7 @@
     <el-dialog
       v-model="allocationDialogVisible"
       :title="allocationDialogTitle"
-      width="min(1120px, 96vw)"
+      width="min(1320px, 98vw)"
       :close-on-click-modal="false"
       destroy-on-close
     >
@@ -372,13 +372,22 @@
           <el-descriptions :column="4" border size="small" class="allocation-summary">
             <el-descriptions-item label="客户">{{ allocationPlan.contract.customer_name }}</el-descriptions-item>
             <el-descriptions-item label="合同金额">{{ formatMoney(Number(allocationPlan.contract.total_amount)) }}</el-descriptions-item>
-            <el-descriptions-item label="合同已收（固定）">{{ formatMoney(Number(allocationPlan.contract.paid_amount)) }}</el-descriptions-item>
+            <el-descriptions-item label="合同已收（到账不变）">{{ formatMoney(Number(allocationPlan.contract.paid_amount)) }}</el-descriptions-item>
             <el-descriptions-item label="合同待收">{{ formatMoney(Number(allocationPlan.contract.unpaid_amount)) }}</el-descriptions-item>
           </el-descriptions>
 
-          <div class="allocation-section-heading">订单余额预览</div>
+          <div class="allocation-heading">
+            <div>
+              <div class="allocation-section-heading">订单余额调整</div>
+              <div class="form-hint">编辑“调整后已收”或“调整后待收”，另一项按订单金额自动计算；固定/只读收款保持原归属，已收不能低于固定金额。</div>
+            </div>
+            <el-button size="small" :disabled="allocationSaving" @click="restoreAllocationDraft">恢复当前金额</el-button>
+          </div>
           <el-table :data="allocationPlan.orders" size="small" border stripe>
             <el-table-column prop="order_no" label="订单编号" width="170" />
+            <el-table-column prop="department" label="部门/科室" width="135" show-overflow-tooltip>
+              <template #default="{ row }">{{ row.department || '—' }}</template>
+            </el-table-column>
             <el-table-column prop="project_name" label="项目名称" min-width="170" show-overflow-tooltip />
             <el-table-column label="订单金额" width="125" align="right">
               <template #default="{ row }">{{ formatMoney(Number(row.total_amount)) }}</template>
@@ -386,75 +395,115 @@
             <el-table-column label="当前已收" width="125" align="right">
               <template #default="{ row }">{{ formatMoney(Number(row.paid_amount)) }}</template>
             </el-table-column>
-            <el-table-column label="调整后已收" width="135" align="right">
-              <template #default="{ row }">{{ formatMoney(proposedOrderPaid(row)) }}</template>
-            </el-table-column>
-            <el-table-column label="调整后待收" width="135" align="right">
+            <el-table-column label="调整后已收" width="180" align="right">
               <template #default="{ row }">
-                <span :class="proposedOrderUnpaid(row) > 0 ? 'text-danger' : 'text-success'">
-                  {{ formatMoney(proposedOrderUnpaid(row)) }}
-                </span>
+                <el-input-number
+                  :model-value="proposedOrderPaid(row)"
+                  :min="Math.max(0, Number(row.fixed_paid_amount))"
+                  :max="Math.max(Number(row.total_amount), Number(row.paid_amount))"
+                  :precision="2"
+                  :step="1"
+                  controls-position="right"
+                  :disabled="!canEditAllocationOrder(row) || allocationSaving"
+                  @update:model-value="value => setProposedOrderPaid(row, value)"
+                />
+              </template>
+            </el-table-column>
+            <el-table-column label="调整后待收" width="180" align="right">
+              <template #default="{ row }">
+                <el-input-number
+                  :model-value="proposedOrderUnpaid(row)"
+                  :min="0"
+                  :max="Math.max(0, Number(row.total_amount) - Number(row.fixed_paid_amount))"
+                  :precision="2"
+                  :step="1"
+                  controls-position="right"
+                  :disabled="!canEditAllocationOrder(row) || allocationSaving"
+                  @update:model-value="value => setProposedOrderUnpaid(row, value)"
+                />
               </template>
             </el-table-column>
           </el-table>
 
-          <div class="allocation-toolbar">
-            <span class="form-hint">每笔收款可拆分到多个订单；保留在“合同预收/暂不分配”的金额仍计入合同已收。</span>
-            <div>
-              <el-button size="small" :disabled="!editableAllocationPayments.length" @click="autoAllocateByUnpaid">按待收余额生成草案</el-button>
-              <el-button size="small" :disabled="!editableAllocationPayments.length" @click="restoreAllocationDraft">恢复当前分配</el-button>
+          <section class="allocation-calculator" aria-live="polite">
+            <div class="allocation-calculator-heading">
+              <strong>分配计算器</strong>
+              <el-tag :type="allocationDifferenceCents === 0 ? 'success' : 'danger'" size="small">
+                {{ allocationDifferenceCents === 0 ? '金额已平' : '金额未平' }}
+              </el-tag>
             </div>
-          </div>
-
-          <div v-if="!allocationPlan.payments.length" class="form-hint">该合同暂无可查看的有效收款记录。</div>
-          <el-card v-for="payment in allocationPlan.payments" :key="payment.payment_id" shadow="never" class="allocation-receipt-card">
-            <template #header>
-              <div class="allocation-receipt-header">
-                <strong>{{ payment.payment_no }}</strong>
-                <span>{{ Number(payment.amount) < 0 ? '退款' : '到账' }} {{ formatMoney(Number(payment.amount)) }}</span>
-                <span>{{ formatDate(payment.paid_at) || '日期未登记' }}</span>
-                <el-tag size="small" :type="payment.bank_sourced ? 'success' : 'info'">{{ payment.bank_sourced ? '银行台账' : '其他收款' }}</el-tag>
-                <el-tag v-if="payment.inferred_legacy" size="small" type="warning">按历史订单归属识别</el-tag>
-                <el-tag v-if="!payment.editable" size="small" type="warning">只读</el-tag>
+            <div class="allocation-calculator-grid">
+              <div class="allocation-calculator-card">
+                <span>本合同可调整金额</span>
+                <strong>{{ formatMoney(fromCents(editableAllocationTotalCents)) }}</strong>
               </div>
-            </template>
-            <template v-if="payment.editable">
-              <el-table :data="allocationTargets" size="small" border>
-                <el-table-column prop="label" label="分配目标" min-width="200" />
-                <el-table-column label="本次分配金额" width="230" align="right">
-                  <template #default="{ row: target }">
-                    <el-input-number
-                      v-model="allocationDraft[payment.payment_id][target.key]"
-                      :min="0"
-                      :precision="2"
-                      :step="1"
-                      controls-position="right"
-                      :disabled="allocationSaving"
-                    />
+              <div class="allocation-calculator-card">
+                <span>订单调整后已收（可调整部分）</span>
+                <strong>{{ formatMoney(fromCents(adjustedOrderAllocationCents)) }}</strong>
+              </div>
+              <div class="allocation-calculator-card allocation-reserve-card">
+                <label for="contract-unallocated-amount">合同预收/暂不分配</label>
+                <el-input-number
+                  id="contract-unallocated-amount"
+                  v-model="allocationUnallocatedDraft"
+                  :min="0"
+                  :max="fromCents(editableAllocationTotalCents)"
+                  :precision="2"
+                  :step="1"
+                  controls-position="right"
+                  :disabled="!editableAllocationPayments.length || allocationSaving"
+                />
+              </div>
+              <div class="allocation-calculator-card allocation-difference-card" :class="{ 'is-balanced': allocationDifferenceCents === 0 }">
+                <span>相差金额</span>
+                <strong>{{ formatMoney(fromCents(Math.abs(allocationDifferenceCents))) }}</strong>
+              </div>
+            </div>
+            <div class="allocation-balance-message" :class="allocationDifferenceCents === 0 ? 'is-balanced' : 'is-unbalanced'">
+              {{ allocationBalanceMessage }}
+            </div>
+            <div class="form-hint">计算口径：本合同可调整金额 = 订单调整后已收（可调整部分） + 合同预收/暂不分配。</div>
+          </section>
+
+          <el-alert v-if="!editableAllocationPayments.length" title="当前没有可调整的收款记录；锁定或只读收款不会被修改。" type="warning" :closable="false" />
+
+          <el-collapse v-if="allocationPlan.payments.length" v-model="allocationReceiptsExpanded" class="allocation-receipts">
+            <el-collapse-item name="receipts">
+              <template #title>
+                <span>收款明细（只读核对）</span>
+                <span class="allocation-receipt-count">{{ allocationPlan.payments.length }} 笔 · 展开查看编号、日期、当前归属与只读原因</span>
+              </template>
+              <el-table :data="allocationPlan.payments" size="small" border stripe>
+                <el-table-column prop="payment_no" label="收款编号" min-width="170" />
+                <el-table-column label="到账金额" width="125" align="right">
+                  <template #default="{ row }">{{ formatMoney(Number(row.amount)) }}</template>
+                </el-table-column>
+                <el-table-column label="收款日期" width="130">
+                  <template #default="{ row }">{{ formatDate(row.paid_at) || '日期未登记' }}</template>
+                </el-table-column>
+                <el-table-column label="来源" width="110">
+                  <template #default="{ row }">{{ row.bank_sourced ? '银行台账' : '其他收款' }}</template>
+                </el-table-column>
+                <el-table-column label="当前归属" min-width="240" show-overflow-tooltip>
+                  <template #default="{ row }">{{ paymentAllocationSummary(row) }}</template>
+                </el-table-column>
+                <el-table-column label="状态" min-width="210">
+                  <template #default="{ row }">
+                    <el-tag size="small" :type="row.editable ? 'success' : 'warning'">{{ row.editable ? '可调整' : '只读' }}</el-tag>
+                    <span v-if="!row.editable" class="allocation-lock-reason">{{ row.lock_reason }}</span>
+                    <span v-else-if="row.inferred_legacy" class="allocation-lock-reason">按历史订单归属识别</span>
                   </template>
                 </el-table-column>
               </el-table>
-              <div class="form-hint">
-                本次可调整分配 {{ formatMoney(Number(payment.allocated_total)) }}；未进入合同分配的 {{ formatMoney(Number(payment.unallocated_amount)) }} 会保持原状。
-              </div>
-            </template>
-            <template v-else>
-              <el-alert :title="payment.lock_reason || '该收款当前不可调整'" type="warning" :closable="false" />
-              <el-table v-if="payment.allocations.length" :data="payment.allocations" size="small" border style="margin-top: 8px">
-                <el-table-column prop="order_no" label="当前归属" min-width="220" />
-                <el-table-column label="金额" width="160" align="right">
-                  <template #default="{ row }">{{ formatMoney(Number(row.amount)) }}</template>
-                </el-table-column>
-              </el-table>
-            </template>
-          </el-card>
+            </el-collapse-item>
+          </el-collapse>
 
           <el-form label-position="top" class="allocation-reason-form">
             <el-form-item label="调整原因（写入操作日志）" required>
               <el-input v-model="allocationReason" type="textarea" :rows="2" maxlength="500" show-word-limit placeholder="例如：按客户指定的订单重新核对收款归属" />
             </el-form-item>
           </el-form>
-          <el-alert v-if="allocationValidationError" :title="allocationValidationError" type="warning" :closable="false" />
+          <el-alert v-if="allocationValidationError" :title="allocationValidationError" type="error" :closable="false" />
           <el-alert v-if="allocationRequestError" type="error" :closable="false" class="allocation-request-error">
             <template #title>{{ allocationRequestError }}</template>
             <el-button v-if="allocationRequestError.includes('已被其他操作更新')" link type="primary" @click="reloadAllocationPlan">
@@ -488,6 +537,7 @@ import {
   type BankReceiptStatus,
   type ContractAllocationPlan,
   type ContractAllocationPlanOrder,
+  type ContractAllocationPlanPayment,
 } from '@/api/payments'
 import { getCompanyAccountOptions, type CompanyAccount } from '@/api/companyAccounts'
 import type { CustomerDebtContract, CustomerDebtItem, CustomerDebtOrder, PaymentResponse } from '@/types/api'
@@ -689,12 +739,10 @@ const allocationContractId = ref('')
 const allocationContractNo = ref('')
 const allocationReason = ref('')
 const allocationRequestError = ref('')
-const allocationDraft = reactive<Record<string, Record<string, number>>>({})
+const allocationPaidDraft = reactive<Record<string, number>>({})
+const allocationUnallocatedDraft = ref(0)
+const allocationReceiptsExpanded = ref<string[]>([])
 const allocationDialogTitle = computed(() => `调整合同收款分配 · ${allocationContractNo.value || ''}`)
-const allocationTargets = computed(() => [
-  { key: CONTRACT_ALLOCATION_KEY, label: '合同预收 / 暂不分配' },
-  ...(allocationPlan.value?.orders || []).map(order => ({ key: order.id, label: `${order.order_no} · ${order.project_name}` })),
-])
 const editableAllocationPayments = computed(() => allocationPlan.value?.payments.filter(payment => payment.editable) || [])
 
 function cents(value: string | number | null | undefined) {
@@ -705,52 +753,64 @@ function fromCents(value: number) {
   return value / 100
 }
 
-function initializeAllocationDraft(plan: ContractAllocationPlan) {
-  for (const key of Object.keys(allocationDraft)) delete allocationDraft[key]
-  for (const payment of plan.payments) {
-    if (!payment.editable) continue
-    const values: Record<string, number> = { [CONTRACT_ALLOCATION_KEY]: 0 }
-    for (const order of plan.orders) values[order.id] = 0
-    for (const line of payment.allocations) {
-      const key = line.order_id || CONTRACT_ALLOCATION_KEY
-      if (key in values) values[key] = fromCents(cents(line.amount))
-    }
-    allocationDraft[payment.payment_id] = values
-  }
+function currentEditableUnallocatedCents(plan: ContractAllocationPlan) {
+  return plan.payments
+    .filter(payment => payment.editable)
+    .flatMap(payment => payment.allocations)
+    .filter(allocation => !allocation.order_id)
+    .reduce((sum, allocation) => sum + cents(allocation.amount), 0)
 }
 
-function allocationDraftTotalCents(paymentId: string) {
-  return Object.values(allocationDraft[paymentId] || {}).reduce((sum, amount) => sum + cents(amount), 0)
+function initializeAllocationDraft(plan: ContractAllocationPlan) {
+  for (const key of Object.keys(allocationPaidDraft)) delete allocationPaidDraft[key]
+  for (const order of plan.orders) allocationPaidDraft[order.id] = fromCents(cents(order.paid_amount))
+  allocationUnallocatedDraft.value = fromCents(currentEditableUnallocatedCents(plan))
 }
 
 const hasAllocationChanges = computed(() => {
   const plan = allocationPlan.value
   if (!plan) return false
-  return plan.payments.some(payment => {
-    if (!payment.editable) return false
-    const draft = allocationDraft[payment.payment_id] || {}
-    const current = new Map(payment.allocations.map(line => [line.order_id || CONTRACT_ALLOCATION_KEY, cents(line.amount)]))
-    return allocationTargets.value.some(target => cents(draft[target.key]) !== (current.get(target.key) || 0))
-  })
+  return plan.orders.some(order => cents(allocationPaidDraft[order.id]) !== cents(order.paid_amount))
+    || cents(allocationUnallocatedDraft.value) !== currentEditableUnallocatedCents(plan)
+})
+
+const editableAllocationTotalCents = computed(() => editableAllocationPayments.value.reduce(
+  (sum, payment) => sum + cents(payment.allocated_total), 0,
+))
+
+const adjustedOrderAllocationCents = computed(() => {
+  const plan = allocationPlan.value
+  if (!plan) return 0
+  return plan.orders.reduce((sum, order) => sum + Math.max(
+    0,
+    cents(allocationPaidDraft[order.id] ?? order.paid_amount) - cents(order.fixed_paid_amount),
+  ), 0)
+})
+
+const allocationDifferenceCents = computed(() => editableAllocationTotalCents.value
+  - adjustedOrderAllocationCents.value
+  - cents(allocationUnallocatedDraft.value))
+
+const allocationBalanceMessage = computed(() => {
+  if (allocationDifferenceCents.value === 0) return '金额已平衡：订单分配与合同预收合计等于本合同可调整金额。'
+  if (allocationDifferenceCents.value > 0) {
+    return `尚有 ${formatMoney(fromCents(allocationDifferenceCents.value))} 未分配，请调整订单金额或合同预收。`
+  }
+  return `分配超出可调整金额 ${formatMoney(fromCents(Math.abs(allocationDifferenceCents.value)))}，请减少订单金额或合同预收。`
 })
 
 const allocationValidationError = computed(() => {
   const plan = allocationPlan.value
   if (!plan) return ''
-  for (const payment of editableAllocationPayments.value) {
-    if (allocationDraftTotalCents(payment.payment_id) !== cents(payment.allocated_total)) {
-      return `${payment.payment_no} 的分配合计需要保持 ${formatMoney(Number(payment.allocated_total))}。`
-    }
-  }
+  if (allocationUnallocatedDraft.value < 0) return '合同预收/暂不分配金额不能小于零。'
   for (const order of plan.orders) {
-    const editableCents = editableAllocationPayments.value.reduce(
-      (sum, payment) => sum + cents(allocationDraft[payment.payment_id]?.[order.id]), 0,
-    )
-    const plannedCents = cents(order.fixed_paid_amount) + editableCents
-    const currentCents = cents(order.paid_amount)
-    const limitCents = cents(order.total_amount)
-    if (plannedCents < 0) return `${order.order_no} 调整后已收金额不能小于零。`
-    if (plannedCents > limitCents && plannedCents > currentCents) return `${order.order_no} 调整后会新增超收，请重新分配。`
+    const targetPaid = cents(allocationPaidDraft[order.id] ?? order.paid_amount)
+    const fixedPaid = cents(order.fixed_paid_amount)
+    const currentPaid = cents(order.paid_amount)
+    const total = cents(order.total_amount)
+    if (targetPaid < 0) return `${order.order_no} 调整后已收金额不能小于零。`
+    if (targetPaid < fixedPaid) return `${order.order_no} 调整后已收不能低于不可调整的固定收款 ${formatMoney(Number(order.fixed_paid_amount))}。`
+    if (targetPaid > total && targetPaid > currentPaid) return `${order.order_no} 调整后会新增超收，请重新分配。`
   }
   return ''
 })
@@ -759,6 +819,7 @@ const canSaveAllocation = computed(() => Boolean(
   allocationPlan.value
   && editableAllocationPayments.value.length
   && hasAllocationChanges.value
+  && allocationDifferenceCents.value === 0
   && allocationReason.value.trim()
   && !allocationValidationError.value
   && !allocationRequestError.value
@@ -767,14 +828,45 @@ const canSaveAllocation = computed(() => Boolean(
 ))
 
 function proposedOrderPaid(order: ContractAllocationPlanOrder) {
-  const editableCents = editableAllocationPayments.value.reduce(
-    (sum, payment) => sum + cents(allocationDraft[payment.payment_id]?.[order.id]), 0,
-  )
-  return fromCents(cents(order.fixed_paid_amount) + editableCents)
+  return allocationPaidDraft[order.id] ?? Number(order.paid_amount)
 }
 
 function proposedOrderUnpaid(order: ContractAllocationPlanOrder) {
   return Math.max(0, fromCents(cents(order.total_amount) - cents(proposedOrderPaid(order))))
+}
+
+function canEditAllocationOrder(order: ContractAllocationPlanOrder) {
+  return editableAllocationTotalCents.value > 0
+    && (
+      cents(order.fixed_paid_amount) < cents(order.total_amount)
+      || cents(order.paid_amount) > cents(order.fixed_paid_amount)
+    )
+}
+
+function setProposedOrderPaid(order: ContractAllocationPlanOrder, value: number | null | undefined) {
+  if (value == null || !canEditAllocationOrder(order)) return
+  const min = Math.max(0, cents(order.fixed_paid_amount))
+  const max = Math.max(cents(order.total_amount), cents(order.paid_amount))
+  allocationPaidDraft[order.id] = fromCents(Math.max(min, Math.min(max, cents(value))))
+}
+
+function setProposedOrderUnpaid(order: ContractAllocationPlanOrder, value: number | null | undefined) {
+  if (value == null || !canEditAllocationOrder(order)) return
+  const total = cents(order.total_amount)
+  const minPaid = Math.max(0, cents(order.fixed_paid_amount))
+  const maxUnpaid = Math.max(0, total - minPaid)
+  const unpaid = Math.max(0, Math.min(maxUnpaid, cents(value)))
+  setProposedOrderPaid(order, fromCents(total - unpaid))
+}
+
+function paymentAllocationSummary(payment: ContractAllocationPlanPayment) {
+  const assigned = payment.allocations
+    .map(allocation => `${allocation.order_id ? allocation.order_no : '合同预收'} ${formatMoney(Number(allocation.amount))}`)
+    .join('、') || '暂无合同内分配'
+  const outside = Number(payment.unallocated_amount) > 0
+    ? `；合同外未分配 ${formatMoney(Number(payment.unallocated_amount))}`
+    : ''
+  return `${assigned}${outside}`
 }
 
 async function openAllocationAdjustment(contract: ContractOption) {
@@ -786,6 +878,7 @@ async function openAllocationAdjustment(contract: ContractOption) {
   allocationPlan.value = null
   allocationRequestError.value = ''
   allocationReason.value = ''
+  allocationReceiptsExpanded.value = []
   try {
     const plan = await getContractAllocationPlan(contract.id)
     allocationPlan.value = plan
@@ -803,28 +896,6 @@ function restoreAllocationDraft() {
   initializeAllocationDraft(allocationPlan.value)
   allocationReason.value = ''
   allocationRequestError.value = ''
-}
-
-function autoAllocateByUnpaid() {
-  const plan = allocationPlan.value
-  if (!plan) return
-  const projected = new Map(plan.orders.map(order => [order.id, cents(order.fixed_paid_amount)]))
-  for (const payment of editableAllocationPayments.value) {
-    let remaining = cents(payment.allocated_total)
-    const draft = allocationDraft[payment.payment_id]
-    for (const target of allocationTargets.value) draft[target.key] = 0
-    for (const order of plan.orders) {
-      if (remaining <= 0) break
-      const alreadyPaid = projected.get(order.id) || 0
-      const capacity = Math.max(0, cents(order.total_amount) - alreadyPaid)
-      const assigned = Math.min(remaining, capacity)
-      if (assigned <= 0) continue
-      draft[order.id] = fromCents(assigned)
-      projected.set(order.id, alreadyPaid + assigned)
-      remaining -= assigned
-    }
-    draft[CONTRACT_ALLOCATION_KEY] = fromCents(remaining)
-  }
 }
 
 async function reloadAllocationPlan() {
@@ -853,13 +924,9 @@ async function reloadAllocationPlan() {
 async function saveAllocationAdjustment() {
   const plan = allocationPlan.value
   if (!plan || !canSaveAllocation.value) return
-  const changedCount = editableAllocationPayments.value.filter(payment => {
-    const current = new Map(payment.allocations.map(line => [line.order_id || CONTRACT_ALLOCATION_KEY, cents(line.amount)]))
-    return allocationTargets.value.some(target => cents(allocationDraft[payment.payment_id]?.[target.key]) !== (current.get(target.key) || 0))
-  }).length
   try {
     await ElMessageBox.confirm(
-      `即将调整 ${changedCount} 笔收款的合同内分配。到账金额和银行流水不变，是否确认？`,
+      '系统将按调整后的订单已收金额和合同预收金额，依收款日期重新分配合同内收款。实际到账金额、收款日期和银行流水不变，是否确认？',
       '确认调整收款分配',
       { confirmButtonText: '确认调整', cancelButtonText: '返回检查', type: 'warning', distinguishCancelAndClose: true },
     )
@@ -872,13 +939,11 @@ async function saveAllocationAdjustment() {
     const updated = await adjustContractAllocationPlan(plan.contract.id, {
       expected_revision: plan.revision,
       reason: allocationReason.value.trim(),
-      payments: editableAllocationPayments.value.map(payment => ({
-        payment_id: payment.payment_id,
-        allocations: allocationTargets.value.map(target => ({
-          order_id: target.key === CONTRACT_ALLOCATION_KEY ? null : target.key,
-          amount: Number(allocationDraft[payment.payment_id]?.[target.key] || 0).toFixed(2),
-        })),
+      orders: plan.orders.map(order => ({
+        order_id: order.id,
+        paid_amount: Number(proposedOrderPaid(order)).toFixed(2),
       })),
+      contract_unallocated_amount: Number(allocationUnallocatedDraft.value).toFixed(2),
     })
     allocationPlan.value = updated
     initializeAllocationDraft(updated)
@@ -1005,15 +1070,31 @@ watch(() => [route.query.section, route.query.order_id, route.query.associate_or
 .association-alert { margin-top: 12px; }
 .allocation-editor { min-height: 120px; }
 .allocation-summary { margin: 14px 0 18px; }
-.allocation-section-heading { margin: 18px 0 8px; font-weight: 600; color: var(--ad-text); }
-.allocation-toolbar { display: flex; align-items: center; justify-content: space-between; gap: 12px; flex-wrap: wrap; margin: 14px 0 8px; }
-.allocation-receipt-card { margin-top: 10px; }
-.allocation-receipt-header { display: flex; align-items: center; gap: 12px; flex-wrap: wrap; }
+.allocation-heading { display: flex; align-items: center; justify-content: space-between; gap: 12px; margin: 14px 0 8px; }
+.allocation-section-heading { margin: 0 0 4px; font-weight: 600; color: var(--ad-text); }
+.allocation-calculator { margin-top: 16px; padding: 16px; border: 1px solid var(--ad-border); border-radius: 8px; background: var(--ad-surface-muted, var(--el-fill-color-lighter)); }
+.allocation-calculator-heading { display: flex; align-items: center; justify-content: space-between; margin-bottom: 12px; color: var(--ad-text); }
+.allocation-calculator-grid { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 10px; }
+.allocation-calculator-card { display: flex; min-width: 0; flex-direction: column; justify-content: center; gap: 8px; padding: 12px; border: 1px solid var(--ad-border); border-radius: 7px; background: var(--ad-surface, #fff); }
+.allocation-calculator-card > span, .allocation-calculator-card > label { color: var(--ad-text-secondary); font-size: 12px; }
+.allocation-calculator-card > strong { color: var(--ad-text); font-size: 18px; font-variant-numeric: tabular-nums; }
+.allocation-reserve-card :deep(.el-input-number) { width: 100%; }
+.allocation-difference-card.is-balanced { border-color: var(--el-color-success-light-5); background: var(--el-color-success-light-9); }
+.allocation-difference-card.is-balanced > strong { color: var(--el-color-success); }
+.allocation-difference-card:not(.is-balanced) { border-color: var(--el-color-danger-light-5); background: var(--el-color-danger-light-9); }
+.allocation-difference-card:not(.is-balanced) > strong { color: var(--el-color-danger); }
+.allocation-balance-message { margin-top: 10px; font-size: 13px; line-height: 1.5; }
+.allocation-balance-message.is-balanced { color: var(--el-color-success); }
+.allocation-balance-message.is-unbalanced { color: var(--el-color-danger); }
+.allocation-receipts { margin-top: 14px; }
+.allocation-receipt-count { margin-left: 12px; color: var(--ad-text-secondary); font-size: 12px; }
+.allocation-lock-reason { margin-left: 8px; color: var(--ad-text-secondary); font-size: 12px; }
 .allocation-reason-form { margin-top: 18px; }
 .allocation-request-error { margin-top: 12px; }
 @media (max-width: 720px) {
-  .allocation-toolbar { align-items: flex-start; }
+  .allocation-heading { align-items: flex-start; }
+  .allocation-calculator-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
   .allocation-summary :deep(.el-descriptions__body) { overflow-x: auto; }
-  .allocation-receipt-header { gap: 8px; }
+  .allocation-receipt-count { display: none; }
 }
 </style>

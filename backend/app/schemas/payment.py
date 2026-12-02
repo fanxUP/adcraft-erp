@@ -97,22 +97,18 @@ class BankReceiptUnlink(BaseModel):
     reason: str = Field(min_length=1, max_length=500)
 
 
-class ContractAllocationLine(BaseModel):
-    """One receipt's proposed allocation to an order or contract credit."""
+class ContractOrderAllocationTarget(BaseModel):
+    """Desired cumulative received amount for an order in a contract."""
 
-    order_id: UUID | None = None
-    amount: Decimal = Field(ge=0, max_digits=14, decimal_places=2)
-
-
-class ContractPaymentAllocationPlan(BaseModel):
-    payment_id: UUID
-    allocations: list[ContractAllocationLine]
+    order_id: UUID
+    paid_amount: Decimal = Field(ge=0, max_digits=14, decimal_places=2)
 
 
 class ContractAllocationAdjustment(BaseModel):
     expected_revision: str = Field(min_length=64, max_length=64)
     reason: str = Field(min_length=1, max_length=500)
-    payments: list[ContractPaymentAllocationPlan]
+    orders: list[ContractOrderAllocationTarget]
+    contract_unallocated_amount: Decimal = Field(ge=0, max_digits=14, decimal_places=2)
 
     @field_validator("reason")
     @classmethod

@@ -312,44 +312,93 @@ class ContractAllocationService:
             raise AllocationRevisionConflict("合同收款分配已被其他操作更新，请刷新后重试")
 
         editable_rows = {row["payment_id"]: row for row in state["receipts"] if row["editable"]}
-        submitted: dict[UUID, dict[UUID | None, Decimal]] = {}
-        for payment_plan in data["payments"]:
-            payment_id = payment_plan["payment_id"]
-            if payment_id in submitted:
-                raise ValueError("同一笔收款不能重复提交")
-            if payment_id not in editable_rows:
-                raise ValueError("收款已变化或当前不可调整，请刷新后重试")
-            target_map: dict[UUID | None, Decimal] = {}
-            for line in payment_plan["allocations"]:
-                order_id = line["order_id"]
-                if order_id is not None and order_id not in {row["id"] for row in state["orders"]}:
-                    raise ValueError("分配目标必须是当前合同下的有效订单")
-                if order_id in target_map:
-                    raise ValueError("同一笔收款的分配目标不能重复")
-                amount = _money(line["amount"])
-                if amount < ZERO:
-                    raise ValueError("分配金额不能小于零")
-                target_map[order_id] = amount
-            submitted[payment_id] = target_map
+        order_rows = {row["id"]: row for row in state["orders"]}
+        submitted_paid: dict[UUID, Decimal] = {}
+        for target in data["orders"]:
+            order_id = target["order_id"]
+            if order_id in submitted_paid:
+                raise ValueError("订单调整金额不能重复提交")
+            if order_id not in order_rows:
+                raise ValueError("调整目标必须是当前合同下的有效订单")
+            submitted_paid[order_id] = _money(target["paid_amount"])
 
-        if set(submitted) != set(editable_rows):
-            raise ValueError("合同收款列表已变化，请刷新后重新提交")
+        if set(submitted_paid) != set(order_rows):
+            raise ValueError("合同订单列表已变化，请刷新后重新提交")
 
-        new_paid_by_order: dict[UUID, Decimal] = defaultdict(lambda: ZERO)
-        old_paid_by_order: dict[UUID, Decimal] = defaultdict(lambda: ZERO)
+        requested_contract_unallocated = _money(data["contract_unallocated_amount"])
+        if requested_contract_unallocated < ZERO:
+            raise ValueError("合同预收金额不能小于零")
+
+        adjustable_total = sum(
+            (_money(row["allocated_total"]) for row in editable_rows.values()),
+            ZERO,
+        )
+        editable_paid_by_order: dict[UUID, Decimal] = {}
+        paid_after_by_order: dict[UUID, Decimal] = {}
+        for order_id, row in order_rows.items():
+            paid_after = submitted_paid[order_id]
+            fixed_paid = _money(row["fixed_paid_amount"])
+            current_paid = _money(row["paid_amount"])
+            total = _money(row["total_amount"])
+            if paid_after < ZERO:
+                raise ValueError(f"{row['order_no']} 调整后已收金额不能小于零")
+            if paid_after < fixed_paid:
+                raise ValueError(
+                    f"{row['order_no']} 调整后已收金额不能低于不可调整的固定收款 {fixed_paid:.2f} 元"
+                )
+            if paid_after > total and paid_after > current_paid:
+                raise ValueError(f"{row['order_no']} 调整后会新增超收，请重新分配")
+            editable_paid_by_order[order_id] = _money(paid_after - fixed_paid)
+            paid_after_by_order[order_id] = paid_after
+
+        requested_adjustable_total = (
+            sum(editable_paid_by_order.values(), ZERO) + requested_contract_unallocated
+        )
+        difference = _money(adjustable_total - requested_adjustable_total)
+        if difference != ZERO:
+            if difference > ZERO:
+                raise ValueError(f"还有 {difference:.2f} 元未分配，请先完成金额平衡")
+            raise ValueError(f"分配金额超出可调整金额 {-difference:.2f} 元，请重新核对")
+
+        # Aggregate order targets are mapped to individual receipts by receipt
+        # date, oldest first. Receipt totals remain unchanged, and all generated
+        # allocation deltas remain append-only audit facts.
+        proposed_by_payment: dict[UUID, dict[UUID | None, Decimal]] = {
+            payment_id: dict.fromkeys([None, *order_rows.keys()], ZERO)
+            for payment_id in editable_rows
+        }
+        remaining_by_payment = {
+            payment_id: _money(row["allocated_total"])
+            for payment_id, row in editable_rows.items()
+        }
+        allocation_targets = [
+            (order_id, amount)
+            for order_id, amount in editable_paid_by_order.items()
+            if amount > ZERO
+        ]
+        allocation_targets.append((None, requested_contract_unallocated))
+        for target_id, target_amount in allocation_targets:
+            remaining_target = _money(target_amount)
+            for payment_id in editable_rows:
+                if remaining_target <= ZERO:
+                    break
+                available = remaining_by_payment[payment_id]
+                if available <= ZERO:
+                    continue
+                assigned = min(available, remaining_target)
+                proposed_by_payment[payment_id][target_id] += assigned
+                remaining_by_payment[payment_id] -= assigned
+                remaining_target -= assigned
+            if remaining_target != ZERO:
+                raise ValueError("收款可调整金额不足以满足订单分配目标，请刷新后重试")
+
         changes = []
         for payment_id, row in editable_rows.items():
-            proposed = submitted[payment_id]
+            proposed = proposed_by_payment[payment_id]
             if sum(proposed.values(), ZERO) != row["allocated_total"]:
-                raise ValueError(f"{row['payment_no']} 的合同内分配总额必须保持 {row['allocated_total']:.2f} 元")
+                raise ValueError("收款分配金额未平衡，请刷新后重试")
             current = row["current"]
             all_targets = set(current) | set(proposed)
-            for target_id in all_targets:
-                old_amount = _money(current.get(target_id, ZERO))
-                new_amount = _money(proposed.get(target_id, ZERO))
-                if target_id is not None:
-                    old_paid_by_order[target_id] += old_amount
-                    new_paid_by_order[target_id] += new_amount
             if any(_money(current.get(target, ZERO)) != _money(proposed.get(target, ZERO)) for target in all_targets):
                 changes.append({
                     "payment_id": str(payment_id),
@@ -369,26 +418,13 @@ class ContractAllocationService:
         if not changes:
             raise ValueError("分配内容没有变化")
 
-        order_rows = {row["id"]: row for row in state["orders"]}
-        paid_after_by_order = {}
-        for order_id, row in order_rows.items():
-            current_paid = row["paid_amount"]
-            fixed_paid = current_paid - old_paid_by_order[order_id]
-            proposed_paid = fixed_paid + new_paid_by_order[order_id]
-            total = row["total_amount"]
-            if proposed_paid < ZERO:
-                raise ValueError(f"{row['order_no']} 调整后已收金额不能小于零")
-            if proposed_paid > total and proposed_paid > current_paid:
-                raise ValueError(f"{row['order_no']} 调整后会新增超收，请重新分配")
-            paid_after_by_order[order_id] = proposed_paid
-
         from app.services.payment_service import StatementService
 
         contract = state["contract"]
         await StatementService(self.db).capture_confirmed_for_customer(contract.customer_id)
         for payment_id, row in editable_rows.items():
             payment: Payment = row["payment"]
-            proposed = submitted[payment_id]
+            proposed = proposed_by_payment[payment_id]
             current = row["current"]
             if row["inferred_legacy"]:
                 for target, amount in current.items():
@@ -416,11 +452,12 @@ class ContractAllocationService:
                 ))
 
         for order_id, paid in paid_after_by_order.items():
-            order: BusinessDocument = order_rows[order_id]["document"]
-            if paid == order_rows[order_id]["paid_amount"]:
+            row = order_rows[order_id]
+            order: BusinessDocument = row["document"]
+            if paid == row["paid_amount"]:
                 continue
             order.paid_amount = paid
-            order.unpaid_amount = max(_money(order.total_amount) - paid, ZERO)
+            order.unpaid_amount = max(_money(row["total_amount"]) - paid, ZERO)
             order.updated_at = datetime.now()
 
         contract.paid_amount = _money(await self.repo.get_contract_paid_sum(contract.id))
@@ -432,6 +469,24 @@ class ContractAllocationService:
         updated = await self._load_state(contract_id)
         before = {
             "revision": state["revision"],
+            "orders": [
+                {
+                    "order_id": str(row["id"]),
+                    "order_no": row["order_no"],
+                    "paid_amount": _money_text(row["paid_amount"]),
+                    "unpaid_amount": _money_text(row["unpaid_amount"]),
+                }
+                for row in state["orders"]
+            ],
+            "contract_unallocated_amount": _money_text(sum(
+                (
+                    _money(allocation.amount)
+                    for receipt in editable_rows.values()
+                    for target_id, allocation in receipt["current"].items()
+                    if target_id is None
+                ),
+                ZERO,
+            )),
             "payments": [
                 {
                     "payment_id": change["payment_id"],
@@ -444,6 +499,16 @@ class ContractAllocationService:
         }
         after = {
             "revision": updated["revision"],
+            "orders": [
+                {
+                    "order_id": row["id"],
+                    "order_no": row["order_no"],
+                    "paid_amount": row["paid_amount"],
+                    "unpaid_amount": row["unpaid_amount"],
+                }
+                for row in updated["orders"]
+            ],
+            "contract_unallocated_amount": _money_text(requested_contract_unallocated),
             "payments": [
                 {
                     "payment_id": change["payment_id"],

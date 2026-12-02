@@ -92,10 +92,8 @@ export function getContractAllocationPlan(contractId: string) {
 export function adjustContractAllocationPlan(contractId: string, data: {
   expected_revision: string
   reason: string
-  payments: Array<{
-    payment_id: string
-    allocations: Array<{ order_id: string | null; amount: string }>
-  }>
+  orders: Array<{ order_id: string; paid_amount: string }>
+  contract_unallocated_amount: string
 }) {
   return patch<ContractAllocationPlan>(`/payments/contracts/${contractId}/allocation-adjustments`, data)
 }

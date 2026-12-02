@@ -2,7 +2,7 @@
 
 from datetime import datetime, timezone
 from decimal import Decimal
-from unittest.mock import AsyncMock, MagicMock, patch
+from unittest.mock import AsyncMock, MagicMock, call, patch
 from uuid import UUID
 
 import pytest
@@ -145,6 +145,8 @@ def payment_service(mock_payment_repo):
         db = MagicMock()
         db.execute = AsyncMock(return_value=MagicMock(scalar=lambda: False))
         db.get = AsyncMock()
+        db.scalar = AsyncMock(return_value=None)
+        db.scalars = AsyncMock(return_value=MagicMock(all=lambda: []))
         db.flush = AsyncMock()
         db.refresh = AsyncMock()
         svc = PaymentService(db)
@@ -231,6 +233,7 @@ async def test_create_payment(payment_service):
         Contract,
         contract.id,
         with_for_update=True,
+        populate_existing=True,
     )
     db.get.assert_any_await(
         BusinessDocument,
@@ -445,10 +448,10 @@ async def test_void_payment(payment_service):
 
     result = await svc.void_payment(SAMPLE_ORDER_ID, "客户退款")
     assert result["payment_no"] == "PAY20260629-0001"
-    svc.repo.get_by_id.assert_awaited_once_with(
-        SAMPLE_ORDER_ID,
-        for_update=True,
-    )
+    assert svc.repo.get_by_id.await_args_list == [
+        call(SAMPLE_ORDER_ID),
+        call(SAMPLE_ORDER_ID, for_update=True),
+    ]
     svc.repo.void.assert_awaited_once_with(p, "客户退款")
 
 
