@@ -15,8 +15,10 @@ if ! command -v rclone >/dev/null 2>&1; then
   exit 1
 fi
 
+# Only the top-level files are published. The job stages archives in subdirectories.
+archive_filters=(--include '/backup_*.tar.gz' --include '/uploads_*.tar.gz' --include '/*.sha256')
 rclone copy "$BACKUP_DIR" "$RCLONE_REMOTE" --immutable --transfers 4 --checkers 8 \
-  --include 'backup_*.tar.gz' --include 'uploads_*.tar.gz' --include '*.sha256' 2>&1 | tail -5
+  "${archive_filters[@]}" 2>&1 | tail -5
 rclone check "$BACKUP_DIR" "$RCLONE_REMOTE" --one-way --download \
-  --include 'backup_*.tar.gz' --include 'uploads_*.tar.gz' --include '*.sha256' 2>&1 | tail -5
+  "${archive_filters[@]}" 2>&1 | tail -5
 echo "备份已同步到 $RCLONE_REMOTE"

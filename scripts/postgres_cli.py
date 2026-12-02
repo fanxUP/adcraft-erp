@@ -33,8 +33,14 @@ def _setting(name: str, env_file: dict[str, str], default: str = "") -> str:
     return os.environ.get(name) or env_file.get(name) or default
 
 
+def _read_deployment_env(project_dir: Path) -> dict[str, str]:
+    configured = os.environ.get("ADCRAFT_ENV_FILE", "").strip()
+    path = project_dir / Path(configured).expanduser() if configured else project_dir / ".env"
+    return _read_env_file(path)
+
+
 def _connection(project_dir: Path) -> tuple[str, str, str, str, str]:
-    env_file = _read_env_file(project_dir / ".env")
+    env_file = _read_deployment_env(project_dir)
     database_url = _setting("DATABASE_URL_SYNC", env_file)
     if database_url:
         normalized_url = re.sub(

@@ -115,15 +115,12 @@ class UserService:
         self._validate_roles(role_ids, roles)
 
         data["password_hash"] = hash_password(data.pop("password"))
-        user = await self.repo.create(data)
+        user = await self.repo.create({**data, "roles": roles})
         preference = UserPreference(user_id=user.id)
         added = self.db.add(preference)
         if isawaitable(added):
             await added
         await self.db.flush()
-        if roles:
-            await self.repo.set_roles(user, roles)
-
         return await self.get_user(user.id)
 
     @staticmethod
@@ -193,14 +190,13 @@ class UserService:
             "phone": phone,
             "is_active": bool(is_active),
             "must_change_password": True,
+            "roles": roles,
         })
         preference = UserPreference(user_id=user.id)
         added = self.db.add(preference)
         if isawaitable(added):
             await added
         await self.db.flush()
-        if roles:
-            await self.repo.set_roles(user, roles)
         return {"user": user, "initial_password": password}
 
     async def update_user(self, user_id: UUID, data: dict) -> dict:

@@ -479,12 +479,7 @@ class ContractAllocationService:
                 for row in state["orders"]
             ],
             "contract_unallocated_amount": _money_text(sum(
-                (
-                    _money(allocation.amount)
-                    for receipt in editable_rows.values()
-                    for target_id, allocation in receipt["current"].items()
-                    if target_id is None
-                ),
+                (receipt["current"].get(None, ZERO) for receipt in editable_rows.values()),
                 ZERO,
             )),
             "payments": [
@@ -501,10 +496,10 @@ class ContractAllocationService:
             "revision": updated["revision"],
             "orders": [
                 {
-                    "order_id": row["id"],
+                    "order_id": str(row["id"]),
                     "order_no": row["order_no"],
-                    "paid_amount": row["paid_amount"],
-                    "unpaid_amount": row["unpaid_amount"],
+                    "paid_amount": _money_text(row["paid_amount"]),
+                    "unpaid_amount": _money_text(row["unpaid_amount"]),
                 }
                 for row in updated["orders"]
             ],

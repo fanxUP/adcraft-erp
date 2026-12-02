@@ -7,10 +7,16 @@ from uuid import UUID, uuid4
 
 import pytest
 import sqlalchemy as sa
+from fastapi import FastAPI
+from httpx import ASGITransport, AsyncClient
 from pydantic import ValidationError
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from tests.test_order_first_integration import fixture_db, create_order  # noqa: F401
+from app.api.employees import router as employee_router
+from app.api.payments import pay_router
+from app.core.database import get_db
+from app.core.deps import get_current_user
 from app.models.acceptance import AcceptanceForm
 from app.models.business_document import BusinessDocument
 from app.models.contract import Contract
@@ -30,6 +36,98 @@ from app.services.payable_service import PayableService
 from app.services.task_service import DesignTaskService, ProductionTaskService, InstallationTaskService, get_task_delete_impact
 
 pytestmark = [pytest.mark.asyncio, pytest.mark.skipif(not os.getenv("ORDER_FIRST_TEST_URL"), reason="requires isolated order test database")]
+
+
+@pytest.fixture
+def audit_app(fixture_db):
+    db, orders, _ = fixture_db
+    app = FastAPI()
+    app.include_router(pay_router)
+    app.include_router(employee_router)
+
+    async def database():
+        yield db
+
+    app.dependency_overrides[get_db] = database
+    app.dependency_overrides[get_current_user] = lambda: orders.viewer
+    return app
+
+
+@pytest.mark.parametrize("existing_credit", [0, 50])
+async def test_contract_allocation_changes_and_audit_log_are_saved(fixture_db, audit_app, existing_credit):
+    from app.models.contract import ContractDocument
+    from app.models.operation_log import OperationLog
+
+    db, orders, customer = fixture_db
+    order_a = await create_order(orders, customer)
+    order_b = await create_order(orders, customer)
+    order_a_id, order_b_id = UUID(order_a["id"]), UUID(order_b["id"])
+    for order_id in (order_a_id, order_b_id):
+        (await db.get(BusinessDocument, order_id)).status = "completed"
+    contract = Contract(contract_no="TEST-ALLOCATION-CT", customer_id=customer.id,
+                        customer_name=customer.name, project_name="收款分配测试", total_amount=2000)
+    payment = Payment(payment_no="TEST-ALLOCATION-P", customer_id=customer.id,
+                      amount=400, paid_at=datetime(2026, 10, 27))
+    db.add_all([contract, payment])
+    await db.flush()
+    db.add_all(ContractDocument(contract_id=contract.id, document_id=order_id)
+               for order_id in (order_a_id, order_b_id))
+    db.add(PaymentAllocation(payment_id=payment.id, contract_id=contract.id, document_id=order_a_id,
+                             allocated_amount=400 - existing_credit, allocation_type="order"))
+    if existing_credit:
+        db.add(PaymentAllocation(payment_id=payment.id, contract_id=contract.id,
+                                 allocated_amount=existing_credit, allocation_type="contract"))
+    await db.flush()
+
+    path = f"/payments/contracts/{contract.id}/allocation-adjustments"
+    async with AsyncClient(transport=ASGITransport(app=audit_app), base_url="http://test") as client:
+        before = (await client.get(path)).json()["data"]
+        response = await client.patch(path, json={
+            "expected_revision": before["revision"], "reason": "按客户确认调整",
+            "orders": [{"order_id": order_a["id"], "paid_amount": "150.25"},
+                       {"order_id": order_b["id"], "paid_amount": "249.75"}],
+            "contract_unallocated_amount": "0.00",
+        })
+        assert response.status_code == 200, response.text
+        assert (await client.get(path)).json()["data"] == response.json()["data"]
+
+    await db.commit()
+    log = await db.scalar(sa.select(OperationLog).where(
+        OperationLog.object_id == contract.id, OperationLog.action == "allocation_adjustment",
+    ))
+    assert log.before_data["contract_unallocated_amount"] == f"{existing_credit:.2f}"
+    assert log.after_data["contract_unallocated_amount"] == "0.00"
+    audited = {row["order_id"]: (row["paid_amount"], row["unpaid_amount"]) for row in log.after_data["orders"]}
+    assert audited == {order_a["id"]: ("150.25", "849.75"), order_b["id"]: ("249.75", "750.25")}
+    await db.refresh(payment)
+    assert (payment.amount, payment.paid_at) == (400, datetime(2026, 10, 27))
+
+
+async def test_employee_creation_persists_login_with_selected_role(fixture_db, audit_app):
+    from app.models.employee import Employee
+    from app.models.employment_history import EmploymentHistory
+    from app.models.user import Role, User, user_roles
+    from app.models.user_preferences import UserPreference
+
+    db, _, _ = fixture_db
+    designer = Role(name="designer", permissions=[])
+    db.add(designer)
+    await db.flush()
+    async with AsyncClient(transport=ASGITransport(app=audit_app), base_url="http://test") as client:
+        response = await client.post("/employees/", json={
+            "employee_no": "TEST-ROLE", "name": "测试设计员工", "role_ids": [str(designer.id)],
+        })
+        assert response.status_code == 200, response.text
+    employee_id = UUID(response.json()["data"]["id"])
+    await db.commit()
+
+    employee = await db.get(Employee, employee_id, populate_existing=True)
+    user = await db.get(User, employee.user_id, populate_existing=True)
+    assert user.username == employee.employee_no == "TEST-ROLE"
+    assert user.must_change_password and user.is_active
+    assert await db.scalar(sa.select(user_roles.c.role_id).where(user_roles.c.user_id == user.id)) == designer.id
+    assert await db.scalar(sa.select(UserPreference.user_id).where(UserPreference.user_id == user.id)) == user.id
+    assert await db.scalar(sa.select(EmploymentHistory.change_type).where(EmploymentHistory.employee_id == employee_id)) == "hire"
 
 
 @pytest.mark.parametrize("value", [None, "", "2026-02-30", "not-a-date"])

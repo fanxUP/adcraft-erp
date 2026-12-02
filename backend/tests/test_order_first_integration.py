@@ -558,16 +558,31 @@ async def test_dashboard_excludes_pending_and_retains_cancelled_settlement(fixtu
     from app.services.report_service import ReportService
     db, service, customer = fixture_db
     await create_order(service, customer)
-    active = await create_order(service, customer)
-    doc = await db.get(BusinessDocument, UUID(active['id']))
-    doc.status = 'cancelled'; doc.deleted_at = datetime(2026,10,26)
-    doc.total_amount = 300; doc.paid_amount=100; doc.unpaid_amount=200
+    legacy_order = await create_order(service, customer)
+    legacy = await db.get(BusinessDocument, UUID(legacy_order["id"]))
+    legacy.status = "cancelled"
+    legacy.deleted_at = datetime(2026, 10, 26)
+
+    settlement_order = await create_order(service, customer)
+    doc = await db.get(BusinessDocument, UUID(settlement_order["id"]))
+    doc.status = "designing"
+    db.add(Payment(payment_no="TEST-SETTLEMENT-P", customer_id=customer.id, document_id=doc.id,
+                   amount=100, paid_at=datetime(2026, 10, 26)))
     await db.flush()
+    current = await service.documents.get_by_id(doc.id)
+    data = dict(reason="客户确认取消结算", expected_updated_at=current["updated_at"], settlement_amount=300)
+    preview = await service.deletion_preview(doc.id, data)
+    await service.delete(doc.id, {**data, **{key: preview[key] for key in ("preview_id", "plan_hash", "preview_expires_at")}})
+
     report = ReportService(db, service.viewer)
-    assert await report._sum_orders(datetime(2026,10,1),datetime(2026,10,31,23,59,59)) == 300
-    assert await report._calc_month_unpaid(datetime(2026,10,1),datetime(2026,10,31,23,59,59)) == 200
-    ranking = await report._customer_debt_ranking()
-    assert ranking[0]['debt_amount'] == 200
+    assert await report._sum_orders(datetime(2026, 10, 1), datetime(2026, 10, 31, 23, 59, 59)) == 300
+    assert await report._calc_month_unpaid(datetime(2026, 10, 1), datetime(2026, 10, 31, 23, 59, 59)) == 200
+    assert (await report._customer_debt_ranking())[0]["debt_amount"] == 200
+    assert (await report.get_monthly_report(2026, 10))["unpaid_amount"] == 200
+    debt, = await report.get_customer_debt()
+    assert debt["debt_amount"] == 200
+    assert [row["id"] for row in debt["standalone_orders"]] == [settlement_order["id"]]
+    assert legacy.unpaid_amount == 1000
 
 
 async def test_draft_statement_tracks_order_and_confirmed_statement_is_frozen(fixture_db):

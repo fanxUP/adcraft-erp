@@ -29,6 +29,7 @@ async def test_migration_preserves_rows_and_sums_grants_and_guarded_rollback(fix
     # The schema fixture uses current models. These later references did not
     # exist at the company account migration's starting revision.
     await db.execute(text(f"ALTER TABLE {Payment.__tablename__} DROP COLUMN payment_account_id"))
+    await db.execute(text(f"ALTER TABLE {Payment.__tablename__} DROP COLUMN bank_ledger_entry_id"))
     await db.execute(text("DROP TABLE bank_ledger_entries"))
     await db.execute(text("DROP TABLE company_accounts"))
     operator, reader, finance = uuid4(), uuid4(), uuid4()

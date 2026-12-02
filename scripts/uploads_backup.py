@@ -63,6 +63,7 @@ def create(root: Path, target: Path):
     finally:
         if os.path.exists(temporary):
             os.unlink(temporary)
+    return len(manifest)
 
 
 def verify(path: Path):
@@ -117,7 +118,9 @@ def main():
     if args.operation == "create":
         if not args.root:
             parser.error("create requires --root")
-        create(args.root, args.archive)
+        count = create(args.root, args.archive)
+        print(f"附件备份校验完成，共 {count} 个文件")
+        return
     elif args.operation == "restore":
         if not args.destination:
             parser.error("restore requires --destination (empty staging directory)")

@@ -7,6 +7,7 @@ from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 from app.core.permissions import PERM_ORDER_READ
+from app.models.contract import Contract
 
 
 SAMPLE_ORDER_UUID = UUID("33333333-3333-3333-3333-333333333333")
@@ -199,6 +200,7 @@ def make_mock_contract(**kwargs):
     c.total_amount = kwargs.get("total_amount", 100.0)
     c.customer_id = kwargs.get("customer_id", SAMPLE_CUSTOMER_UUID)
     c.customer_name = kwargs.get("customer_name", "测试客户")
+    c.deleted_at = kwargs.get("deleted_at")
     return c
 
 
@@ -207,7 +209,8 @@ async def test_link_orders_to_contract(contract_service):
     """框架合同目标：对每个订单调用 _add_order_as_project。"""
     service, repo = contract_service
     contract = make_mock_contract(contract_type="框架合同")
-    repo.get_by_id = AsyncMock(side_effect=[contract, contract])
+    service.db.get = AsyncMock(return_value=contract)
+    repo.get_by_id = AsyncMock(return_value=contract)
     service._load_linkable_orders = AsyncMock(return_value=[SAMPLE_ORDER_UUID])
     service._add_order_as_project = AsyncMock()
     service._sync_auto_status = AsyncMock()
@@ -217,6 +220,7 @@ async def test_link_orders_to_contract(contract_service):
 
     result = await service.link_orders_to_contract(contract.id, [str(SAMPLE_ORDER_UUID)])
 
+    service.db.get.assert_awaited_once_with(Contract, contract.id, with_for_update=True, populate_existing=True)
     service._load_linkable_orders.assert_awaited_once_with([SAMPLE_ORDER_UUID], contract.id)
     service._add_order_as_project.assert_awaited_once_with(contract, SAMPLE_ORDER_UUID)
     assert result["total_amount"] == 100.0
@@ -227,7 +231,8 @@ async def test_link_orders_to_contract_no_linkable(contract_service):
     """全部订单已关联目标合同时，不建子项目，幂等返回。"""
     service, repo = contract_service
     contract = make_mock_contract(contract_type="框架合同")
-    repo.get_by_id = AsyncMock(side_effect=[contract, contract])
+    service.db.get = AsyncMock(return_value=contract)
+    repo.get_by_id = AsyncMock(return_value=contract)
     service._load_linkable_orders = AsyncMock(return_value=[])
     service._add_order_as_project = AsyncMock()
     service._sync_auto_status = AsyncMock()
@@ -244,12 +249,12 @@ async def test_link_orders_to_contract_no_linkable(contract_service):
 @pytest.mark.asyncio
 async def test_link_orders_normal_contract_rejected(contract_service):
     """普通合同目标被拒绝（加入合同仅支持框架合同）。"""
-    service, repo = contract_service
+    service, _ = contract_service
     contract = make_mock_contract()  # 制作合同
-    repo.get_by_id = AsyncMock(return_value=contract)
+    service.db.get = AsyncMock(return_value=contract)
     service._add_order_as_project = AsyncMock()
 
-    with pytest.raises(ValueError):
+    with pytest.raises(ValueError, match="普通合同请通过"):
         await service.link_orders_to_contract(contract.id, [str(SAMPLE_ORDER_UUID)])
 
     service._add_order_as_project.assert_not_awaited()
@@ -257,10 +262,10 @@ async def test_link_orders_normal_contract_rejected(contract_service):
 
 @pytest.mark.asyncio
 async def test_link_orders_contract_missing(contract_service):
-    service, repo = contract_service
-    repo.get_by_id = AsyncMock(return_value=None)
+    service, _ = contract_service
+    service.db.get = AsyncMock(return_value=None)
 
-    with pytest.raises(ValueError):
+    with pytest.raises(ValueError, match="合同不存在"):
         await service.link_orders_to_contract(SAMPLE_ORDER_UUID, [str(SAMPLE_ORDER_UUID)])
 
 

@@ -6,7 +6,7 @@ from sqlalchemy import and_, func, select, or_
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.permissions import PERM_REPORT_READ, PERM_REPORT_VIEW_FINANCIAL, user_has_permission
-from app.models.business_document import BusinessDocument
+from app.models.business_document import BusinessDocument, BusinessDocumentVersion
 from app.models.contract import Contract, ContractDocument
 from app.models.customer import Customer
 from app.models.payment import Payment, PaymentAllocation
@@ -21,6 +21,29 @@ _BUSINESS_TIMEZONE = ZoneInfo("Asia/Shanghai")
 def _business_now_naive() -> datetime:
     """Return Shanghai business time as naive datetime for existing DB columns."""
     return datetime.now(_BUSINESS_TIMEZONE).replace(tzinfo=None)
+
+
+def _report_order_scope():
+    """Include a recycled order only when its latest cancellation recorded a settlement."""
+    version = BusinessDocumentVersion
+    change_type = version.snapshot["change_type"].astext
+    latest_cancellation = (
+        select(change_type)
+        .where(
+            version.document_id == BusinessDocument.id,
+            or_(change_type == "order_cancelled", version.snapshot["auto_recycled"].astext == "true"),
+        )
+        .order_by(version.version_no.desc())
+        .limit(1)
+        .correlate(BusinessDocument)
+        .scalar_subquery()
+    )
+    return and_(
+        BusinessDocument.doc_type == "order",
+        BusinessDocument.status != "pending_confirm",
+        or_(BusinessDocument.status != "cancelled", latest_cancellation == "order_cancelled"),
+        or_(BusinessDocument.deleted_at.is_(None), BusinessDocument.total_amount > 0, BusinessDocument.paid_amount > 0),
+    )
 
 
 class ReportService:
@@ -171,10 +194,7 @@ class ReportService:
         }
 
     async def get_customer_debt(self) -> list:
-        """Return customers with active contracts for the receivables overview (contract-based only).
-
-        应收管理只反映合同应收/已收/欠款：只有报价单、或只有未关联合同的独立订单的客户不再列入。
-        """
+        """Return receivables from contracts and eligible standalone orders."""
         self._ensure_financial_access()
         # Fetch all active customers
         c_result = await self.db.execute(
@@ -198,8 +218,10 @@ class ReportService:
         # Batch-fetch all orders grouped by customer
         orders_result = await self.db.execute(
             select(BusinessDocument)
-            .where(or_(BusinessDocument.deleted_at.is_(None), BusinessDocument.total_amount > 0, BusinessDocument.paid_amount > 0), BusinessDocument.doc_type == "order",
-                   BusinessDocument.status != "pending_confirm", BusinessDocument.customer_id.in_(customer_ids))
+            .where(
+                _report_order_scope(),
+                BusinessDocument.customer_id.in_(customer_ids),
+            )
             .order_by(
                 BusinessDocument.order_date.desc().nullslast(),
                 BusinessDocument.created_at.desc(),
@@ -373,7 +395,6 @@ class ReportService:
             standalone = [order for order in all_orders if order.customer_id == c.id and order.id not in linked_order_ids]
             customer_contracts = [ct for ct in all_contracts if ct.customer_id == c.id]
 
-            # 应收管理只保留有合同的客户（只有报价单 / 有订单没合同的客户不再列入）
             if not customer_contracts and not standalone:
                 continue
 
@@ -458,8 +479,11 @@ class ReportService:
 
     async def _sum_orders(self, start: datetime, end: datetime) -> float:
         result = await self.db.execute(
-            select(func.coalesce(func.sum(BusinessDocument.total_amount), 0))
-            .where(and_(BusinessDocument.doc_type == "order", BusinessDocument.status != "pending_confirm", or_(BusinessDocument.deleted_at.is_(None), BusinessDocument.total_amount > 0, BusinessDocument.paid_amount > 0), BusinessDocument.order_date >= start.date(), BusinessDocument.order_date <= end.date()))
+            select(func.coalesce(func.sum(BusinessDocument.total_amount), 0)).where(
+                _report_order_scope(),
+                BusinessDocument.order_date >= start.date(),
+                BusinessDocument.order_date <= end.date(),
+            )
         )
         return result.scalar() or 0
 
@@ -472,8 +496,11 @@ class ReportService:
 
     async def _calc_month_unpaid(self, start: datetime, end: datetime) -> float:
         result = await self.db.execute(
-            select(func.coalesce(func.sum(BusinessDocument.unpaid_amount), 0))
-            .where(and_(BusinessDocument.doc_type == "order", BusinessDocument.status != "pending_confirm", or_(BusinessDocument.deleted_at.is_(None), BusinessDocument.total_amount > 0, BusinessDocument.paid_amount > 0), BusinessDocument.order_date >= start.date(), BusinessDocument.order_date <= end.date()))
+            select(func.coalesce(func.sum(BusinessDocument.unpaid_amount), 0)).where(
+                _report_order_scope(),
+                BusinessDocument.order_date >= start.date(),
+                BusinessDocument.order_date <= end.date(),
+            )
         )
         return result.scalar() or 0
 
@@ -501,9 +528,7 @@ class ReportService:
         """All confirmed order balances, counted once regardless of contracts."""
         result = await self.db.execute(
             select(BusinessDocument.customer_id, func.sum(BusinessDocument.unpaid_amount))
-            .where(BusinessDocument.doc_type == "order", BusinessDocument.status != "pending_confirm",
-                   BusinessDocument.unpaid_amount > 0,
-                   or_(BusinessDocument.deleted_at.is_(None), BusinessDocument.total_amount > 0))
+            .where(_report_order_scope(), BusinessDocument.unpaid_amount > 0)
             .group_by(BusinessDocument.customer_id)
         )
         debt_map = {row[0]: float(row[1]) for row in result.all()}
@@ -529,7 +554,9 @@ class ReportService:
         end_date = end.date() if end.time() == time.min else end.date() + timedelta(days=1)
         result = await self.db.execute(
             select(BusinessDocument).where(
-                and_(BusinessDocument.doc_type == "order", BusinessDocument.status != "pending_confirm", or_(BusinessDocument.deleted_at.is_(None), BusinessDocument.total_amount > 0, BusinessDocument.paid_amount > 0), BusinessDocument.order_date >= start.date(), BusinessDocument.order_date < end_date)
+                _report_order_scope(),
+                BusinessDocument.order_date >= start.date(),
+                BusinessDocument.order_date < end_date,
             ).order_by(
                 BusinessDocument.order_date.desc().nullslast(),
                 BusinessDocument.created_at.desc(),

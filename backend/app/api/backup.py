@@ -6,6 +6,7 @@ Designed for admin users only.
 
 import asyncio
 import logging
+import os
 import re
 import subprocess
 import tarfile
@@ -18,6 +19,7 @@ from fastapi import APIRouter, Body, Depends, File, UploadFile
 from fastapi.responses import FileResponse
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.core.config import settings
 from app.core.database import get_db, engine
 from app.core.deps import get_current_user
 from app.core.permissions import require_permission, PERM_BACKUP_CREATE, PERM_BACKUP_READ, PERM_BACKUP_RESTORE, PERM_BACKUP_DELETE
@@ -125,7 +127,7 @@ async def create_backup(
     db: AsyncSession = Depends(get_db),
     current_user: User = Depends(require_permission(PERM_BACKUP_CREATE)),
 ):
-    """Create a database-only backup."""
+    """Create a database backup with a separately verified attachment archive."""
     if not BACKUP_SCRIPT.exists():
         return error(50001, f"备份脚本不存在: {BACKUP_SCRIPT}")
 
@@ -133,6 +135,12 @@ async def create_backup(
         result = subprocess.run(
             ["bash", str(BACKUP_SCRIPT)],
             cwd=str(PROJECT_DIR),
+            env={
+                **os.environ,
+                "PROJECT_DIR": str(PROJECT_DIR),
+                "DATABASE_URL_SYNC": settings.DATABASE_URL_SYNC,
+                "LOCAL_UPLOAD_DIR": os.path.abspath(settings.LOCAL_UPLOAD_DIR),
+            },
             capture_output=True,
             text=True,
             timeout=300,  # 5 minute timeout
