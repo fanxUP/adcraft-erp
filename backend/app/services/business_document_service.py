@@ -388,10 +388,10 @@ class BusinessDocumentService:
         return self._to_detail(updated)
 
     async def _sync_framework_contract_projects(self, doc) -> None:
-        """订单保存后自动同步关联框架合同项目的 项目名称/部门 为订单最新值。
+        """订单保存后同步关联框架合同项目名称；草稿合同的部门也同步为订单最新值。
 
-        框架合同项目行存的是创建时的快照，订单后续修改不会自动反映到合同项目列表，
-        这里在订单更新时把项目的 项目名称/部门 同步为订单最新值；项目金额不覆盖（人工调整优先）。
+        项目名称始终跟随关联订单，避免订单改名后合同项目列表保留已失效名称。
+        部门只在草稿合同中自动同步；项目金额不覆盖（人工调整优先）。
         """
         from app.models.framework_contract import (
             FrameworkContractProject,
@@ -411,12 +411,14 @@ class BusinessDocumentService:
         changed = False
         for p in projects:
             contract = getattr(p, "contract", None)
-            if contract is not None and contract.status != "draft":
-                continue
             if (p.project_name or "") != (doc.project_name or ""):
                 p.project_name = doc.project_name
                 changed = True
-            if (p.department or "") != (doc.department or ""):
+            if (
+                contract is not None
+                and contract.status == "draft"
+                and (p.department or "") != (doc.department or "")
+            ):
                 p.department = doc.department
                 changed = True
         if changed:

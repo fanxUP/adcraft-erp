@@ -101,13 +101,14 @@ async def get_available_projects(
         .where(ContractModel.deleted_at.is_(None))
     )
 
-    # 统一查询：客户下未关联的活跃单据（订单+报价）
+    # 框架合同只能关联订单；取消订单不属于可用资源。
     result = await db.execute(
         select(BusinessDocument)
         .where(
             BusinessDocument.deleted_at.is_(None),
             BusinessDocument.customer_id == UUID(customer_id),
             BusinessDocument.doc_type == "order",
+            BusinessDocument.status != "cancelled",
             not_(BusinessDocument.id.in_(used_sub)),
             not_(BusinessDocument.id.in_(contract_used_sub)),
         )
@@ -131,6 +132,8 @@ async def get_available_projects(
         .where(
             BusinessDocument.deleted_at.is_(None),
             BusinessDocument.customer_id == UUID(customer_id),
+            BusinessDocument.doc_type == "order",
+            BusinessDocument.status != "cancelled",
             BusinessDocument.project_name.isnot(None),
             BusinessDocument.project_name != "",
         )
