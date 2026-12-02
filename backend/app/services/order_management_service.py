@@ -8,7 +8,7 @@ from decimal import Decimal
 import hmac
 from uuid import UUID, uuid4
 
-from sqlalchemy import exists, func, select, text
+from sqlalchemy import exists, func, or_, select, text
 from sqlalchemy.orm import selectinload
 
 from app.models.business_document import BusinessDocument, BusinessDocumentVersion, OrderChangeAction
@@ -509,7 +509,28 @@ class OrderManagementService:
         from app.services.payment_service import PaymentService
         from app.models.contract import Contract
         await self._lock_request(data["request_id"])
+        doc_snapshot = await self._order(order_id, deleted=True)
+        contract_ids = await PaymentRepository(self.db).get_contract_ids_for_document(doc_snapshot.id)
+        allocation_contract_ids = set((await self.db.scalars(
+            select(PaymentAllocation.contract_id)
+            .join(Payment, Payment.id == PaymentAllocation.payment_id)
+            .where(
+                Payment.active(),
+                or_(
+                    PaymentAllocation.document_id == doc_snapshot.id,
+                    Payment.document_id == doc_snapshot.id,
+                ),
+            )
+            .distinct()
+        )).all())
+        lock_contract_ids = set(contract_ids) | allocation_contract_ids
+        for contract_id in sorted(lock_contract_ids, key=str):
+            await self.db.scalar(
+                select(Contract).where(Contract.id == contract_id).with_for_update()
+            )
         doc = await self._order(order_id, deleted=True, lock=True)
+        if set(await PaymentRepository(self.db).get_contract_ids_for_document(doc.id)) != set(contract_ids):
+            raise ValueError("订单合同归属已变化，请刷新后重新处理资金")
         key = f"funds:{data['request_id']}"
         previous = (await self.db.execute(select(BusinessDocumentVersion.id).where(
             BusinessDocumentVersion.document_id == doc.id,
@@ -525,7 +546,6 @@ class OrderManagementService:
             paid = money(await PaymentRepository(self.db).get_document_paid_sum(doc.id))
             if amount > max(money(doc.total_amount) - paid, ZERO):
                 raise ValueError("收款金额超过订单未收金额")
-            contract_ids = await PaymentRepository(self.db).get_contract_ids_for_document(doc.id)
             if len(contract_ids) > 1:
                 raise ValueError("订单关联多个合同，请从应收管理明确选择收款合同")
             payment = Payment(payment_no=await generate_payment_no(self.db), document_id=doc.id,

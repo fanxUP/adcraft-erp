@@ -1,7 +1,10 @@
 from uuid import UUID
+from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
+from sqlalchemy.orm import selectinload
 
 from app.core.permissions import PERM_ORDER_VIEW_PRICE, user_has_permission
+from app.models.contract import Contract
 from app.models.user import User
 from app.models.framework_contract import FrameworkContractProject
 from app.repositories.framework_contract_repo import FrameworkContractProjectRepository
@@ -174,8 +177,9 @@ class FrameworkContractService:
 
     async def _validate_contract_is_framework(self, contract_id: UUID) -> None:
         """框架合同项目只能挂在框架合同下；普通合同（制作/采购等）订单应走 contract_documents 直连。"""
-        from app.models.contract import Contract
-        contract = await self.db.get(Contract, contract_id)
+        contract = await self.db.get(
+            Contract, contract_id, with_for_update=True, populate_existing=True,
+        )
         if not contract or contract.deleted_at is not None:
             raise ValueError("合同不存在")
         if contract.contract_type != "框架合同":
@@ -184,9 +188,9 @@ class FrameworkContractService:
     async def create_project(self, data: dict) -> dict:
         data["contract_id"] = UUID(data["contract_id"])
         data["customer_id"] = UUID(data["customer_id"])
+        await self._validate_contract_is_framework(data["contract_id"])
         data["document_ids"] = self._combine_document_ids(data)
         await self._validate_order_ids(data["document_ids"])
-        await self._validate_contract_is_framework(data["contract_id"])
 
         project = await self.repo.create(data)
         project = await self.repo.get_by_id(project.id)
@@ -197,9 +201,28 @@ class FrameworkContractService:
         return self._redact_financial_fields(result)
 
     async def update_project(self, project_id: UUID, data: dict) -> dict:
-        project = await self.repo.get_by_id(project_id)
-        if not project:
+        snapshot = await self.repo.get_by_id(project_id)
+        if not snapshot:
             raise ValueError("框架合同项目不存在")
+
+        contract = await self.db.get(
+            Contract, snapshot.contract_id, with_for_update=True, populate_existing=True,
+        )
+        if not contract or contract.deleted_at is not None:
+            raise ValueError("框架合同不存在或已删除")
+        project_query = (
+            select(FrameworkContractProject)
+            .where(
+                FrameworkContractProject.id == project_id,
+                FrameworkContractProject.deleted_at.is_(None),
+            )
+            .options(selectinload(FrameworkContractProject.documents))
+            .with_for_update()
+            .execution_options(populate_existing=True)
+        )
+        project = await self.db.scalar(project_query)
+        if not project or project.contract_id != contract.id:
+            raise ValueError("框架合同项目关联已变化，请刷新后重试")
 
         has_doc_update = any(k in data for k in ("document_ids", "order_ids"))
         if has_doc_update:
@@ -217,10 +240,21 @@ class FrameworkContractService:
         return self._redact_financial_fields(result)
 
     async def delete_project(self, project_id: UUID) -> bool:
-        project = await self.repo.get_by_id(project_id)
-        if not project:
+        snapshot = await self.repo.get_by_id(project_id)
+        if not snapshot:
             return False
-        cid = project.contract_id
+        contract = await self.db.get(
+            Contract, snapshot.contract_id, with_for_update=True, populate_existing=True,
+        )
+        if not contract or contract.deleted_at is not None:
+            return False
+        project = await self.db.get(
+            FrameworkContractProject, project_id,
+            with_for_update=True, populate_existing=True,
+        )
+        if not project or project.deleted_at is not None or project.contract_id != contract.id:
+            return False
+        cid = contract.id
         await self.repo.soft_delete(project)
         await self._sync_contract_total(cid)
         return True

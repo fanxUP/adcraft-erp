@@ -144,6 +144,11 @@
                       <StatusTag :status="ct.status_view || ct.status" size="sm" />
                     </template>
                   </el-table-column>
+                  <el-table-column v-if="canAdjustAllocation" label="操作" width="150" fixed="right">
+                    <template #default="{ row: ct }">
+                      <el-button text type="primary" size="small" @click="openAllocationAdjustment(ct)">调整收款分配</el-button>
+                    </template>
+                  </el-table-column>
                 </el-table>
               </template>
             </template>
@@ -346,6 +351,123 @@
         <el-button type="primary" :disabled="!selectedContract || !!associationError" :loading="saving" @click="confirmAssociation">确认关联</el-button>
       </template>
     </el-dialog>
+
+    <el-dialog
+      v-model="allocationDialogVisible"
+      :title="allocationDialogTitle"
+      width="min(1120px, 96vw)"
+      :close-on-click-modal="false"
+      destroy-on-close
+    >
+      <div v-loading="allocationLoading" class="allocation-editor">
+        <el-alert v-if="allocationRequestError && !allocationPlan" :title="allocationRequestError" type="error" :closable="false" />
+        <template v-if="allocationPlan">
+          <el-alert
+            title="调整只改变合同内收款归属，到账金额、收款日期和银行台账流水保持不变。"
+            description="保存会追加分配变更记录；按现有资金安全规则，调整后的收款不能直接作废或解除关联。若合同关联本身错误，请先解除关联并重新关联合同。"
+            type="info"
+            :closable="false"
+            show-icon
+          />
+          <el-descriptions :column="4" border size="small" class="allocation-summary">
+            <el-descriptions-item label="客户">{{ allocationPlan.contract.customer_name }}</el-descriptions-item>
+            <el-descriptions-item label="合同金额">{{ formatMoney(Number(allocationPlan.contract.total_amount)) }}</el-descriptions-item>
+            <el-descriptions-item label="合同已收（固定）">{{ formatMoney(Number(allocationPlan.contract.paid_amount)) }}</el-descriptions-item>
+            <el-descriptions-item label="合同待收">{{ formatMoney(Number(allocationPlan.contract.unpaid_amount)) }}</el-descriptions-item>
+          </el-descriptions>
+
+          <div class="allocation-section-heading">订单余额预览</div>
+          <el-table :data="allocationPlan.orders" size="small" border stripe>
+            <el-table-column prop="order_no" label="订单编号" width="170" />
+            <el-table-column prop="project_name" label="项目名称" min-width="170" show-overflow-tooltip />
+            <el-table-column label="订单金额" width="125" align="right">
+              <template #default="{ row }">{{ formatMoney(Number(row.total_amount)) }}</template>
+            </el-table-column>
+            <el-table-column label="当前已收" width="125" align="right">
+              <template #default="{ row }">{{ formatMoney(Number(row.paid_amount)) }}</template>
+            </el-table-column>
+            <el-table-column label="调整后已收" width="135" align="right">
+              <template #default="{ row }">{{ formatMoney(proposedOrderPaid(row)) }}</template>
+            </el-table-column>
+            <el-table-column label="调整后待收" width="135" align="right">
+              <template #default="{ row }">
+                <span :class="proposedOrderUnpaid(row) > 0 ? 'text-danger' : 'text-success'">
+                  {{ formatMoney(proposedOrderUnpaid(row)) }}
+                </span>
+              </template>
+            </el-table-column>
+          </el-table>
+
+          <div class="allocation-toolbar">
+            <span class="form-hint">每笔收款可拆分到多个订单；保留在“合同预收/暂不分配”的金额仍计入合同已收。</span>
+            <div>
+              <el-button size="small" :disabled="!editableAllocationPayments.length" @click="autoAllocateByUnpaid">按待收余额生成草案</el-button>
+              <el-button size="small" :disabled="!editableAllocationPayments.length" @click="restoreAllocationDraft">恢复当前分配</el-button>
+            </div>
+          </div>
+
+          <div v-if="!allocationPlan.payments.length" class="form-hint">该合同暂无可查看的有效收款记录。</div>
+          <el-card v-for="payment in allocationPlan.payments" :key="payment.payment_id" shadow="never" class="allocation-receipt-card">
+            <template #header>
+              <div class="allocation-receipt-header">
+                <strong>{{ payment.payment_no }}</strong>
+                <span>{{ Number(payment.amount) < 0 ? '退款' : '到账' }} {{ formatMoney(Number(payment.amount)) }}</span>
+                <span>{{ formatDate(payment.paid_at) || '日期未登记' }}</span>
+                <el-tag size="small" :type="payment.bank_sourced ? 'success' : 'info'">{{ payment.bank_sourced ? '银行台账' : '其他收款' }}</el-tag>
+                <el-tag v-if="payment.inferred_legacy" size="small" type="warning">按历史订单归属识别</el-tag>
+                <el-tag v-if="!payment.editable" size="small" type="warning">只读</el-tag>
+              </div>
+            </template>
+            <template v-if="payment.editable">
+              <el-table :data="allocationTargets" size="small" border>
+                <el-table-column prop="label" label="分配目标" min-width="200" />
+                <el-table-column label="本次分配金额" width="230" align="right">
+                  <template #default="{ row: target }">
+                    <el-input-number
+                      v-model="allocationDraft[payment.payment_id][target.key]"
+                      :min="0"
+                      :precision="2"
+                      :step="1"
+                      controls-position="right"
+                      :disabled="allocationSaving"
+                    />
+                  </template>
+                </el-table-column>
+              </el-table>
+              <div class="form-hint">
+                本次可调整分配 {{ formatMoney(Number(payment.allocated_total)) }}；未进入合同分配的 {{ formatMoney(Number(payment.unallocated_amount)) }} 会保持原状。
+              </div>
+            </template>
+            <template v-else>
+              <el-alert :title="payment.lock_reason || '该收款当前不可调整'" type="warning" :closable="false" />
+              <el-table v-if="payment.allocations.length" :data="payment.allocations" size="small" border style="margin-top: 8px">
+                <el-table-column prop="order_no" label="当前归属" min-width="220" />
+                <el-table-column label="金额" width="160" align="right">
+                  <template #default="{ row }">{{ formatMoney(Number(row.amount)) }}</template>
+                </el-table-column>
+              </el-table>
+            </template>
+          </el-card>
+
+          <el-form label-position="top" class="allocation-reason-form">
+            <el-form-item label="调整原因（写入操作日志）" required>
+              <el-input v-model="allocationReason" type="textarea" :rows="2" maxlength="500" show-word-limit placeholder="例如：按客户指定的订单重新核对收款归属" />
+            </el-form-item>
+          </el-form>
+          <el-alert v-if="allocationValidationError" :title="allocationValidationError" type="warning" :closable="false" />
+          <el-alert v-if="allocationRequestError" type="error" :closable="false" class="allocation-request-error">
+            <template #title>{{ allocationRequestError }}</template>
+            <el-button v-if="allocationRequestError.includes('已被其他操作更新')" link type="primary" @click="reloadAllocationPlan">
+              加载最新方案并重置草案
+            </el-button>
+          </el-alert>
+        </template>
+      </div>
+      <template #footer>
+        <el-button :disabled="allocationSaving" @click="allocationDialogVisible = false">取消</el-button>
+        <el-button type="primary" :loading="allocationSaving" :disabled="!canSaveAllocation" @click="saveAllocationAdjustment">确认调整</el-button>
+      </template>
+    </el-dialog>
   </AppPage>
 </template>
 
@@ -353,7 +475,20 @@
 import { computed, onMounted, reactive, ref, watch } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import { ElMessage, ElMessageBox } from 'element-plus'
-import { getBankReceipts, getPayments, voidPayment, getCustomerDebt, linkBankReceipt, unlinkBankReceipt, type BankReceipt, type BankReceiptStatus } from '@/api/payments'
+import {
+  adjustContractAllocationPlan,
+  getBankReceipts,
+  getContractAllocationPlan,
+  getPayments,
+  voidPayment,
+  getCustomerDebt,
+  linkBankReceipt,
+  unlinkBankReceipt,
+  type BankReceipt,
+  type BankReceiptStatus,
+  type ContractAllocationPlan,
+  type ContractAllocationPlanOrder,
+} from '@/api/payments'
 import { getCompanyAccountOptions, type CompanyAccount } from '@/api/companyAccounts'
 import type { CustomerDebtContract, CustomerDebtItem, CustomerDebtOrder, PaymentResponse } from '@/types/api'
 import { useAuthStore } from '@/stores/auth'
@@ -364,6 +499,7 @@ import { AppPage, DataTableShell, PageHeader, PageToolbar, StatePanel, StatusTag
 
 type ContractOption = CustomerDebtContract & { customer_name: string }
 type ReceiptView = 'bank' | 'payments' | 'archive'
+const CONTRACT_ALLOCATION_KEY = '__contract_credit__'
 
 const route = useRoute()
 const router = useRouter()
@@ -372,6 +508,7 @@ const canReadBank = computed(() => auth.can('company_account:ledger_read'))
 const canRegisterInLedger = computed(() => auth.canAll(['company_account:ledger_read', 'company_account:ledger_create']))
 const canAssociate = computed(() => canReadBank.value && auth.canAll(['payment:create', 'report:view_financial']))
 const canUnlink = computed(() => auth.can('payment:void'))
+const canAdjustAllocation = computed(() => auth.canAll(['payment:read', 'payment:allocate', 'report:view_financial']))
 
 const activeTab = ref('debt')
 const debtLoading = ref(false)
@@ -519,10 +656,16 @@ function formatOrderOption(order: CustomerDebtOrder) {
 
 function formatPaymentAllocation(row: PaymentResponse) {
   if (!row.allocations?.length) return row.order_no || '—'
-  return row.allocations.map(allocation => {
-    if (!allocation.document_id) return '合同级'
-    return orderOptions.value.find(order => order.id === allocation.document_id)?.order_no || row.order_no || '订单'
-  }).join('、')
+  const totals = new Map<string, { label: string; amount: number }>()
+  for (const allocation of row.allocations) {
+    const key = allocation.document_id || CONTRACT_ALLOCATION_KEY
+    const existing = totals.get(key)
+    const label = allocation.document_id
+      ? orderOptions.value.find(order => order.id === allocation.document_id)?.order_no || row.order_no || '订单'
+      : '合同预收'
+    totals.set(key, { label, amount: (existing?.amount || 0) + Number(allocation.amount || 0) })
+  }
+  return [...totals.values()].filter(item => Math.abs(item.amount) >= 0.005).map(item => item.label).join('、') || '—'
 }
 
 function receiptFileUrl(path?: string) {
@@ -537,6 +680,222 @@ const showDialog = ref(false)
 const saving = ref(false)
 const selectedReceipt = ref<BankReceipt | null>(null)
 const form = reactive({ contract: '', order: '' })
+
+const allocationDialogVisible = ref(false)
+const allocationLoading = ref(false)
+const allocationSaving = ref(false)
+const allocationPlan = ref<ContractAllocationPlan | null>(null)
+const allocationContractId = ref('')
+const allocationContractNo = ref('')
+const allocationReason = ref('')
+const allocationRequestError = ref('')
+const allocationDraft = reactive<Record<string, Record<string, number>>>({})
+const allocationDialogTitle = computed(() => `调整合同收款分配 · ${allocationContractNo.value || ''}`)
+const allocationTargets = computed(() => [
+  { key: CONTRACT_ALLOCATION_KEY, label: '合同预收 / 暂不分配' },
+  ...(allocationPlan.value?.orders || []).map(order => ({ key: order.id, label: `${order.order_no} · ${order.project_name}` })),
+])
+const editableAllocationPayments = computed(() => allocationPlan.value?.payments.filter(payment => payment.editable) || [])
+
+function cents(value: string | number | null | undefined) {
+  return Math.round(Number(value || 0) * 100)
+}
+
+function fromCents(value: number) {
+  return value / 100
+}
+
+function initializeAllocationDraft(plan: ContractAllocationPlan) {
+  for (const key of Object.keys(allocationDraft)) delete allocationDraft[key]
+  for (const payment of plan.payments) {
+    if (!payment.editable) continue
+    const values: Record<string, number> = { [CONTRACT_ALLOCATION_KEY]: 0 }
+    for (const order of plan.orders) values[order.id] = 0
+    for (const line of payment.allocations) {
+      const key = line.order_id || CONTRACT_ALLOCATION_KEY
+      if (key in values) values[key] = fromCents(cents(line.amount))
+    }
+    allocationDraft[payment.payment_id] = values
+  }
+}
+
+function allocationDraftTotalCents(paymentId: string) {
+  return Object.values(allocationDraft[paymentId] || {}).reduce((sum, amount) => sum + cents(amount), 0)
+}
+
+const hasAllocationChanges = computed(() => {
+  const plan = allocationPlan.value
+  if (!plan) return false
+  return plan.payments.some(payment => {
+    if (!payment.editable) return false
+    const draft = allocationDraft[payment.payment_id] || {}
+    const current = new Map(payment.allocations.map(line => [line.order_id || CONTRACT_ALLOCATION_KEY, cents(line.amount)]))
+    return allocationTargets.value.some(target => cents(draft[target.key]) !== (current.get(target.key) || 0))
+  })
+})
+
+const allocationValidationError = computed(() => {
+  const plan = allocationPlan.value
+  if (!plan) return ''
+  for (const payment of editableAllocationPayments.value) {
+    if (allocationDraftTotalCents(payment.payment_id) !== cents(payment.allocated_total)) {
+      return `${payment.payment_no} 的分配合计需要保持 ${formatMoney(Number(payment.allocated_total))}。`
+    }
+  }
+  for (const order of plan.orders) {
+    const editableCents = editableAllocationPayments.value.reduce(
+      (sum, payment) => sum + cents(allocationDraft[payment.payment_id]?.[order.id]), 0,
+    )
+    const plannedCents = cents(order.fixed_paid_amount) + editableCents
+    const currentCents = cents(order.paid_amount)
+    const limitCents = cents(order.total_amount)
+    if (plannedCents < 0) return `${order.order_no} 调整后已收金额不能小于零。`
+    if (plannedCents > limitCents && plannedCents > currentCents) return `${order.order_no} 调整后会新增超收，请重新分配。`
+  }
+  return ''
+})
+
+const canSaveAllocation = computed(() => Boolean(
+  allocationPlan.value
+  && editableAllocationPayments.value.length
+  && hasAllocationChanges.value
+  && allocationReason.value.trim()
+  && !allocationValidationError.value
+  && !allocationRequestError.value
+  && !allocationLoading.value
+  && !allocationSaving.value,
+))
+
+function proposedOrderPaid(order: ContractAllocationPlanOrder) {
+  const editableCents = editableAllocationPayments.value.reduce(
+    (sum, payment) => sum + cents(allocationDraft[payment.payment_id]?.[order.id]), 0,
+  )
+  return fromCents(cents(order.fixed_paid_amount) + editableCents)
+}
+
+function proposedOrderUnpaid(order: ContractAllocationPlanOrder) {
+  return Math.max(0, fromCents(cents(order.total_amount) - cents(proposedOrderPaid(order))))
+}
+
+async function openAllocationAdjustment(contract: ContractOption) {
+  if (!canAdjustAllocation.value) return
+  allocationContractId.value = contract.id
+  allocationContractNo.value = contract.contract_no
+  allocationDialogVisible.value = true
+  allocationLoading.value = true
+  allocationPlan.value = null
+  allocationRequestError.value = ''
+  allocationReason.value = ''
+  try {
+    const plan = await getContractAllocationPlan(contract.id)
+    allocationPlan.value = plan
+    initializeAllocationDraft(plan)
+  } catch (error) {
+    allocationRequestError.value = getErrorMessage(error, '读取合同收款分配失败')
+    ElMessage.error(allocationRequestError.value)
+  } finally {
+    allocationLoading.value = false
+  }
+}
+
+function restoreAllocationDraft() {
+  if (!allocationPlan.value) return
+  initializeAllocationDraft(allocationPlan.value)
+  allocationReason.value = ''
+  allocationRequestError.value = ''
+}
+
+function autoAllocateByUnpaid() {
+  const plan = allocationPlan.value
+  if (!plan) return
+  const projected = new Map(plan.orders.map(order => [order.id, cents(order.fixed_paid_amount)]))
+  for (const payment of editableAllocationPayments.value) {
+    let remaining = cents(payment.allocated_total)
+    const draft = allocationDraft[payment.payment_id]
+    for (const target of allocationTargets.value) draft[target.key] = 0
+    for (const order of plan.orders) {
+      if (remaining <= 0) break
+      const alreadyPaid = projected.get(order.id) || 0
+      const capacity = Math.max(0, cents(order.total_amount) - alreadyPaid)
+      const assigned = Math.min(remaining, capacity)
+      if (assigned <= 0) continue
+      draft[order.id] = fromCents(assigned)
+      projected.set(order.id, alreadyPaid + assigned)
+      remaining -= assigned
+    }
+    draft[CONTRACT_ALLOCATION_KEY] = fromCents(remaining)
+  }
+}
+
+async function reloadAllocationPlan() {
+  if (!allocationContractId.value || allocationLoading.value) return
+  try {
+    await ElMessageBox.confirm('加载最新分配会丢弃当前未保存的调整。是否继续？', '刷新分配方案', {
+      confirmButtonText: '加载最新方案', cancelButtonText: '继续编辑', type: 'warning',
+    })
+  } catch {
+    return
+  }
+  allocationLoading.value = true
+  try {
+    const plan = await getContractAllocationPlan(allocationContractId.value)
+    allocationPlan.value = plan
+    initializeAllocationDraft(plan)
+    allocationReason.value = ''
+    allocationRequestError.value = ''
+  } catch (error) {
+    allocationRequestError.value = getErrorMessage(error, '刷新分配方案失败')
+  } finally {
+    allocationLoading.value = false
+  }
+}
+
+async function saveAllocationAdjustment() {
+  const plan = allocationPlan.value
+  if (!plan || !canSaveAllocation.value) return
+  const changedCount = editableAllocationPayments.value.filter(payment => {
+    const current = new Map(payment.allocations.map(line => [line.order_id || CONTRACT_ALLOCATION_KEY, cents(line.amount)]))
+    return allocationTargets.value.some(target => cents(allocationDraft[payment.payment_id]?.[target.key]) !== (current.get(target.key) || 0))
+  }).length
+  try {
+    await ElMessageBox.confirm(
+      `即将调整 ${changedCount} 笔收款的合同内分配。到账金额和银行流水不变，是否确认？`,
+      '确认调整收款分配',
+      { confirmButtonText: '确认调整', cancelButtonText: '返回检查', type: 'warning', distinguishCancelAndClose: true },
+    )
+  } catch {
+    return
+  }
+  allocationSaving.value = true
+  allocationRequestError.value = ''
+  try {
+    const updated = await adjustContractAllocationPlan(plan.contract.id, {
+      expected_revision: plan.revision,
+      reason: allocationReason.value.trim(),
+      payments: editableAllocationPayments.value.map(payment => ({
+        payment_id: payment.payment_id,
+        allocations: allocationTargets.value.map(target => ({
+          order_id: target.key === CONTRACT_ALLOCATION_KEY ? null : target.key,
+          amount: Number(allocationDraft[payment.payment_id]?.[target.key] || 0).toFixed(2),
+        })),
+      })),
+    })
+    allocationPlan.value = updated
+    initializeAllocationDraft(updated)
+    allocationDialogVisible.value = false
+    ElMessage.success('合同收款分配已调整，原到账流水保持不变')
+    await Promise.all([fetchDebts(), fetchPayments()])
+  } catch (error) {
+    allocationRequestError.value = getErrorMessage(error, '调整合同收款分配失败')
+    if ((error as { status?: number })?.status === 409) {
+      allocationRequestError.value = '合同收款分配已被其他操作更新。你填写的草案仍保留，可加载最新方案后重新调整。'
+    }
+    ElMessage.error(allocationRequestError.value)
+  } finally {
+    allocationSaving.value = false
+  }
+}
+
 const selectedContract = computed(() => contractOptions.value.find(contract => contract.id === form.contract))
 const selectedContractOrders = computed(() => (selectedContract.value?.orders || []).filter(order =>
   order.status !== 'pending_confirm' && order.status !== 'cancelled' && order.unpaid_amount > 0,
@@ -644,4 +1003,17 @@ watch(() => [route.query.section, route.query.order_id, route.query.associate_or
 .form-hint { margin-top: 4px; color: var(--ad-text-secondary); font-size: 12px; line-height: 1.5; }
 .receipt-description { margin-bottom: 16px; }
 .association-alert { margin-top: 12px; }
+.allocation-editor { min-height: 120px; }
+.allocation-summary { margin: 14px 0 18px; }
+.allocation-section-heading { margin: 18px 0 8px; font-weight: 600; color: var(--ad-text); }
+.allocation-toolbar { display: flex; align-items: center; justify-content: space-between; gap: 12px; flex-wrap: wrap; margin: 14px 0 8px; }
+.allocation-receipt-card { margin-top: 10px; }
+.allocation-receipt-header { display: flex; align-items: center; gap: 12px; flex-wrap: wrap; }
+.allocation-reason-form { margin-top: 18px; }
+.allocation-request-error { margin-top: 12px; }
+@media (max-width: 720px) {
+  .allocation-toolbar { align-items: flex-start; }
+  .allocation-summary :deep(.el-descriptions__body) { overflow-x: auto; }
+  .allocation-receipt-header { gap: 8px; }
+}
 </style>

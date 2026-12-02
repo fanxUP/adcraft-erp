@@ -122,6 +122,7 @@ ALL_PERMISSIONS: list[dict[str, str | None]] = [
     {"code": "payment:read", "name": "查看收款", "description": "查看收款记录"},
     {"code": "payment:create", "name": "创建收款", "description": "创建收款记录"},
     {"code": "payment:void", "name": "作废收款", "description": "作废收款记录"},
+    {"code": "payment:allocate", "name": "调整收款分配", "description": "调整合同下收款在订单与合同预收之间的分配"},
     # Statement
     {"code": "statement:read", "name": "查看对账单", "description": "查看对账单列表和详情"},
     {"code": "statement:create", "name": "创建对账单", "description": "创建新对账单"},
@@ -295,7 +296,7 @@ ROLE_PERMISSION_MAP: dict[str, list[str]] = {
         "order:read",
         "order:view_price", "order_item:view_price",
         "finance:view_cost", "report:view_financial",
-        "payment:read", "payment:create", "payment:void",
+        "payment:read", "payment:create", "payment:void", "payment:allocate",
         "statement:read", "statement:create", "statement:confirm",
         "expense:read", "expense:create", "expense:update", "expense:delete",
         "supplier_center:read", "supplier:read", "supplier:create", "supplier:update",
@@ -338,7 +339,7 @@ ROLE_PERMISSION_MAP: dict[str, list[str]] = {
 
 # ── Roles referenced by the init-db.sh script ──────────────────────────────
 ROLE_NAMES = ["admin", "sales", "designer", "production", "installer", "finance", "resource_manager", "outsource_manager", "manager"]
-PERMISSION_SEED_VERSION = 6
+PERMISSION_SEED_VERSION = 7
 
 
 def builtin_role_permission_codes(role_name: str) -> list[str] | None:

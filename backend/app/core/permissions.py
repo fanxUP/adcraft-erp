@@ -154,6 +154,7 @@ PERM_DESIGN_TASK_DELETE = "design_task:delete"
 PERM_PAYMENT_READ = "payment:read"
 PERM_PAYMENT_CREATE = "payment:create"
 PERM_PAYMENT_VOID = "payment:void"
+PERM_PAYMENT_ALLOCATE = "payment:allocate"
 
 # Statement
 PERM_STATEMENT_READ = "statement:read"

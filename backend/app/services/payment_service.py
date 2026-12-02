@@ -341,9 +341,52 @@ class PaymentService:
         if not reason:
             raise ValueError("作废原因不能为空")
 
+        snapshot = await self.repo.get_by_id(payment_id)
+        if not snapshot:
+            raise ValueError("收款记录不存在")
+        snapshot_allocations = list(snapshot.allocations or [])
+        order_ids = {
+            row.document_id for row in snapshot_allocations if row.document_id is not None
+        }
+        if snapshot.document_id:
+            order_ids.add(snapshot.document_id)
+        contract_ids = {
+            row.contract_id for row in snapshot_allocations if row.contract_id is not None
+        }
+        if not contract_ids and snapshot.document_id:
+            contract_ids.update(await self.repo.get_contract_ids_for_document(snapshot.document_id))
+
+        # Financial writers use the same lock order: contract → order → receipt.
+        # This prevents a contract-level allocation edit from racing with a
+        # void that would otherwise lock the receipt first and then its orders.
+        for contract_id in sorted(contract_ids, key=str):
+            await self.db.scalar(
+                select(Contract).where(Contract.id == contract_id).with_for_update()
+            )
+        if order_ids:
+            order_lock_query = (
+                select(BusinessDocument)
+                .where(BusinessDocument.id.in_(order_ids))
+                .order_by(BusinessDocument.id)
+                .with_for_update()
+            )
+            locked_orders = await self.db.scalars(order_lock_query)
+            locked_orders.all()
         p = await self.repo.get_by_id(payment_id, for_update=True)
         if not p:
             raise ValueError("收款记录不存在")
+        latest_order_ids = {
+            row.document_id for row in list(p.allocations or []) if row.document_id is not None
+        }
+        if p.document_id:
+            latest_order_ids.add(p.document_id)
+        latest_contract_ids = {
+            row.contract_id for row in list(p.allocations or []) if row.contract_id is not None
+        }
+        if not latest_contract_ids and p.document_id:
+            latest_contract_ids.update(await self.repo.get_contract_ids_for_document(p.document_id))
+        if latest_order_ids != order_ids or latest_contract_ids != contract_ids:
+            raise ValueError("收款归属已变化，请刷新后重试")
         if _uuid_or_none(getattr(p, "archive_batch_id", None)):
             raise ValueError("历史归档收款仅供核对")
         if _uuid_or_none(getattr(p, "bank_ledger_entry_id", None)) != bank_ledger_entry_id:

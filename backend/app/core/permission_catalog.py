@@ -64,6 +64,7 @@ PERMISSION_DEPENDENCIES: dict[str, tuple[str, ...]] = {
     ),
     "company_account:ledger_create": ("company_account:ledger_read",),
     "company_account:opening_balance_set": ("company_account:ledger_read",),
+    "payment:allocate": ("payment:read", "report:view_financial"),
     # Delivery task list/actions require detail read permission.
     "task_queue:view_all": ("task_queue:read",),
     "design_task:list": ("design_task:read",),
@@ -207,6 +208,7 @@ SENSITIVE_PERMISSIONS = frozenset({
     "payment:read",
     "payment:create",
     "payment:void",
+    "payment:allocate",
     "statement:read",
     "statement:create",
     "statement:confirm",

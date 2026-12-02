@@ -375,8 +375,12 @@ class ContractService:
 
     async def link_orders_to_contract(self, contract_id: UUID, order_ids: list[str]) -> dict:
         """把订单加入框架合同：自动为每个订单创建子项目并关联（普通合同不支持）。"""
-        contract = await self.repo.get_by_id(contract_id)
-        if not contract:
+        from app.models.contract import Contract
+
+        contract = await self.db.get(
+            Contract, contract_id, with_for_update=True, populate_existing=True,
+        )
+        if not contract or contract.deleted_at is not None:
             raise ValueError("合同不存在")
         if contract.contract_type != "框架合同":
             raise ValueError("普通合同请通过「新建合同」关联订单")
@@ -461,8 +465,12 @@ class ContractService:
         return self._redact_financial_fields(result)
 
     async def update_contract(self, contract_id: UUID, data: dict) -> dict:
-        contract = await self.repo.get_by_id(contract_id)
-        if not contract:
+        from app.models.contract import Contract
+
+        contract = await self.db.get(
+            Contract, contract_id, with_for_update=True, populate_existing=True,
+        )
+        if not contract or contract.deleted_at is not None:
             raise ValueError("合同不存在")
 
         # Handle document_ids update (also support backward-compat order_ids/quote_ids)

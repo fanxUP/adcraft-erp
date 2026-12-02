@@ -1,5 +1,5 @@
 import type { PaymentAccountKind } from './companyAccounts'
-import { apiClient, get, post, put, del } from './index'
+import { apiClient, get, post, put, patch, del } from './index'
 import { PaginatedData, PaymentResponse, StatementResponse, StatementDetailResponse, ExpenseResponse, ExpenseDeleteConfirmedResponse, SuccessResponse, UploadResponse, DashboardData, DailyReportData, MonthlyReportData, CustomerDebtItem, ProjectCostResponse, ProjectCostImportResponse, ProjectCostSummaryResponse, ProjectCostItemSummaryResponse, AttachmentResponse, DebtResponse, QuoteCostResponse, TaskCompletionDetailsResponse, TaskCompletionKind, TaskCompletionPeriod, TaskCompletionSummary, TaskCompletionType, PayableResponse } from '@/types/api'
 
 type ReceiptFilter = { page?: number; page_size?: number; order_id?: string; contract_id?: string; customer_id?: string }
@@ -35,6 +35,71 @@ export function linkBankReceipt(entryId: string, data: {
 export function unlinkBankReceipt(entryId: string, data: { payment_id: string; reason: string }) {
   return post<PaymentResponse>(`/payments/bank-receipts/${entryId}/unlink`, data)
 }
+
+export interface ContractAllocationPlanLine {
+  order_id: string | null
+  order_no: string
+  project_name: string | null
+  amount: string
+}
+
+export interface ContractAllocationPlanOrder {
+  id: string
+  order_no: string
+  project_name: string
+  department: string | null
+  status: string
+  total_amount: string
+  paid_amount: string
+  unpaid_amount: string
+  fixed_paid_amount: string
+}
+
+export interface ContractAllocationPlanPayment {
+  payment_id: string
+  payment_no: string
+  amount: string
+  allocated_total: string
+  unallocated_amount: string
+  paid_at: string | null
+  bank_sourced: boolean
+  remark: string | null
+  editable: boolean
+  lock_reason: string | null
+  inferred_legacy: boolean
+  allocations: ContractAllocationPlanLine[]
+}
+
+export interface ContractAllocationPlan {
+  revision: string
+  contract: {
+    id: string
+    contract_no: string
+    customer_name: string
+    project_name: string
+    total_amount: string
+    paid_amount: string
+    unpaid_amount: string
+  }
+  orders: ContractAllocationPlanOrder[]
+  payments: ContractAllocationPlanPayment[]
+}
+
+export function getContractAllocationPlan(contractId: string) {
+  return get<ContractAllocationPlan>(`/payments/contracts/${contractId}/allocation-adjustments`)
+}
+
+export function adjustContractAllocationPlan(contractId: string, data: {
+  expected_revision: string
+  reason: string
+  payments: Array<{
+    payment_id: string
+    allocations: Array<{ order_id: string | null; amount: string }>
+  }>
+}) {
+  return patch<ContractAllocationPlan>(`/payments/contracts/${contractId}/allocation-adjustments`, data)
+}
+
 export function uploadReceipt(paymentId: string, file: File) {
   const form = new FormData()
   form.append('file', file)

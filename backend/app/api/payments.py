@@ -20,8 +20,10 @@ from app.core.permissions import (
     PERM_EXPENSE_READ,
     PERM_EXPENSE_UPDATE,
     PERM_PAYMENT_CREATE,
+    PERM_PAYMENT_ALLOCATE,
     PERM_PAYMENT_READ,
     PERM_PAYMENT_VOID,
+    PERM_REPORT_VIEW_FINANCIAL,
     PERM_STATEMENT_CONFIRM,
     PERM_STATEMENT_CREATE,
     PERM_STATEMENT_READ,
@@ -36,6 +38,7 @@ from app.models.user import User
 from app.schemas.payment import (
     BankReceiptLink,
     BankReceiptUnlink,
+    ContractAllocationAdjustment,
     DebtSettleCreate,
     ExpenseCreate,
     ExpenseDeleteConfirmed,
@@ -49,6 +52,7 @@ from app.schemas.payment import (
 from app.schemas.common import success, success_paginated
 from app.services.company_account_service import require_account_selection
 from app.services.payment_service import PaymentService, StatementService, ExpenseService
+from app.services.contract_allocation_service import ContractAllocationService, AllocationRevisionConflict
 from app.services.bank_receipt_service import BankReceiptService
 from app.services.project_cost_service import ProjectCostService
 from app.services.finance_category_service import FinanceCategoryService
@@ -56,7 +60,7 @@ from app.services.business_document_service import OrderDataMutationLocked
 from app.services.payable_service import PayableService
 from app.services.task_service import AttachmentService
 from app.services.expenditure_service import ExpenditureFilters, ExpenditureService
-from app.services.operation_log_service import log_operation, OBJ_PAYMENT, OBJ_EXPENSE, OBJ_PROJECT_COST, ACTION_CREATE, ACTION_UPDATE, ACTION_DELETE
+from app.services.operation_log_service import log_operation, OBJ_PAYMENT, OBJ_EXPENSE, OBJ_PROJECT_COST, OBJ_CONTRACT, ACTION_CREATE, ACTION_UPDATE, ACTION_DELETE
 
 pay_router = APIRouter(prefix="/payments", tags=["Payments"])
 stmt_router = APIRouter(prefix="/statements", tags=["Statements"])
@@ -214,6 +218,51 @@ async def unlink_bank_receipt(
         after_data={"reason": data.reason.strip()},
     )
     return success(payment)
+
+
+@pay_router.get("/contracts/{contract_id}/allocation-adjustments")
+async def get_contract_allocation_adjustment(
+    contract_id: UUID,
+    db: AsyncSession = Depends(get_db),
+    current_user: User = Depends(require_all_permissions(PERM_PAYMENT_READ, PERM_REPORT_VIEW_FINANCIAL)),
+):
+    try:
+        plan = await ContractAllocationService(db).get_plan(contract_id)
+    except ValueError as exc:
+        raise HTTPException(422, str(exc)) from exc
+    return success(plan)
+
+
+@pay_router.patch("/contracts/{contract_id}/allocation-adjustments")
+async def adjust_contract_payment_allocations(
+    contract_id: UUID,
+    data: ContractAllocationAdjustment,
+    request: Request,
+    db: AsyncSession = Depends(get_db),
+    current_user: User = Depends(require_all_permissions(
+        PERM_PAYMENT_READ, PERM_PAYMENT_ALLOCATE, PERM_REPORT_VIEW_FINANCIAL,
+    )),
+):
+    try:
+        result = await ContractAllocationService(db).adjust(
+            contract_id, data.model_dump(), current_user.id,
+        )
+    except AllocationRevisionConflict as exc:
+        raise HTTPException(409, str(exc)) from exc
+    except ValueError as exc:
+        raise HTTPException(422, str(exc)) from exc
+    await log_operation(
+        db,
+        current_user.id,
+        current_user.real_name or current_user.username,
+        OBJ_CONTRACT,
+        contract_id,
+        "allocation_adjustment",
+        ip_address=request.client.host if request.client else None,
+        before_data=result["before"],
+        after_data=result["after"],
+    )
+    return success(result["plan"])
 
 
 @pay_router.get("/{payment_id}")
