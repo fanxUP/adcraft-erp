@@ -6,6 +6,7 @@ from pathlib import Path
 from uuid import uuid4
 
 from fastapi import APIRouter, Depends, File, Form, HTTPException, Query, UploadFile
+from pydantic import ValidationError
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.config import settings
@@ -41,8 +42,9 @@ from app.core.permissions import (
     require_any_permission,
     user_has_permission as _user_has_permission,
 )
-from app.models.user import User
+from app.models.business_document import BusinessDocument
 from app.models.task import Attachment, DesignTask, InstallationTask, ProductionTask
+from app.models.user import User
 from app.schemas.common import success, success_paginated
 from app.schemas.task import (
     DesignTaskCreate,
@@ -52,6 +54,7 @@ from app.schemas.task import (
     ProductionTaskCreate,
     ProductionTaskUpdate,
     TaskAssigneeUpdate,
+    TaskBulkActionSelection,
     TaskItemAssigneeUpdate,
     TaskHistoricalLinkRequest,
     TaskItemRollbackRequest,
@@ -441,6 +444,149 @@ _TASK_CHANGE_STATUS_PERMISSIONS = {
     "installation": PERM_INSTALLATION_TASK_CHANGE_STATUS,
 }
 
+_TASK_BULK_TARGETS = {
+    "design": {"start": "designing", "complete": "confirmed"},
+    "production": {"start": "in_progress", "complete": "completed"},
+    "installation": {"start": "in_progress", "complete": "completed"},
+}
+_TASK_BULK_MAX_STORED_BYTES = 200 * 1024 * 1024
+_TASK_BULK_MAX_UPLOAD_ITEMS = 20
+
+
+async def _preview_task_bulk_action(
+    db: AsyncSession,
+    current_user: User,
+    selection: TaskBulkActionSelection,
+) -> dict:
+    """Classify selected order items using the same server action rules as task detail."""
+    task_type = selection.task_type
+    action_name = selection.action
+    target_status = _TASK_BULK_TARGETS[task_type][action_name]
+    service_class = {
+        "design": DesignTaskService,
+        "production": ProductionTaskService,
+        "installation": InstallationTaskService,
+    }[task_type]
+    task_no_field = {
+        "design": "design_no",
+        "production": "production_no",
+        "installation": "installation_no",
+    }[task_type]
+    groups: list[dict] = []
+
+    for entry in selection.entries:
+        task_id = entry.task_id
+        item_ids = [str(item_id) for item_id in entry.order_item_ids]
+        service = service_class(db, current_user)
+        task = await service.get_task(task_id)
+        if task is None:
+            groups.append({
+                "task_id": str(task_id),
+                "task_no": str(task_id),
+                "project_name": "",
+                "eligible": [],
+                "blocked": [
+                    {
+                        "order_item_id": item_id,
+                        "item_name": "订单明细",
+                        "current_status_label": None,
+                        "reason": "任务已不存在或当前账号无权查看",
+                    }
+                    for item_id in item_ids
+                ],
+            })
+            continue
+
+        group = {
+            "task_id": str(task_id),
+            "order_id": task.get("order_id") or task.get("document_id"),
+            "task_no": task.get(task_no_field) or str(task_id),
+            "project_name": task.get("project_name") or "",
+            "eligible": [],
+            "blocked": [],
+        }
+        order_id = task.get("order_id") or task.get("document_id")
+        try:
+            order = await db.get(BusinessDocument, _uuid.UUID(str(order_id)))
+        except (TypeError, ValueError):
+            order = None
+        order_block_reason = None
+        if order is None or getattr(order, "deleted_at", None) is not None:
+            order_block_reason = "关联订单不存在或已删除"
+        elif getattr(order, "status", None) in {"pending_confirm", "cancelled"}:
+            order_block_reason = "关联订单未确认或已取消，不能操作任务"
+        try:
+            options = await get_task_order_item_options(
+                db,
+                task_type,
+                task_id,
+                viewer=current_user,
+            )
+        except ValueError as exc:
+            group["blocked"] = [
+                {
+                    "order_item_id": item_id,
+                    "item_name": "订单明细",
+                    "current_status_label": None,
+                    "reason": str(exc),
+                }
+                for item_id in item_ids
+            ]
+            groups.append(group)
+            continue
+
+        options_by_id = {str(item["id"]): item for item in options}
+        for item_id in item_ids:
+            item = options_by_id.get(item_id)
+            item_name = (item or {}).get("item_name") or "订单明细"
+            current_status_label = (item or {}).get("task_status_label")
+            reason = None
+            if order_block_reason:
+                reason = order_block_reason
+            elif item is None:
+                reason = "订单明细已失效或不属于当前任务"
+            elif not item.get("is_linked"):
+                reason = "该明细未关联到当前任务"
+            elif action_name == "complete" and task.get("review_required"):
+                reason = task.get("review_reason") or "订单变更待复核，请先确认任务执行参数"
+            else:
+                transition = next(
+                    (
+                        candidate
+                        for candidate in item.get("actions", [])
+                        if candidate.get("to_status") == target_status
+                    ),
+                    None,
+                )
+                if transition is None:
+                    current_label = current_status_label or "当前状态"
+                    target_label = "开始" if action_name == "start" else "完成"
+                    reason = f"{current_label}不能批量{target_label}，请先处理该明细的前置状态"
+                elif not transition.get("allowed"):
+                    reason = transition.get("disabled_reason") or "当前明细暂不可操作"
+
+            payload = {
+                "order_item_id": item_id,
+                "item_name": item_name,
+                "current_status_label": current_status_label,
+            }
+            if reason:
+                group["blocked"].append({**payload, "reason": reason})
+            else:
+                group["eligible"].append(payload)
+        groups.append(group)
+
+    eligible_count = sum(len(group["eligible"]) for group in groups)
+    blocked_count = sum(len(group["blocked"]) for group in groups)
+    return {
+        "task_type": task_type,
+        "action": action_name,
+        "target_status": target_status,
+        "groups": groups,
+        "eligible_item_count": eligible_count,
+        "blocked_item_count": blocked_count,
+    }
+
 
 @queue_router.get("/delete-impact")
 async def preview_task_delete(
@@ -566,6 +712,168 @@ async def complete_task_item(
     except ValueError as exc:
         await db.rollback()
         return {"code": 40001, "message": str(exc), "data": None}
+
+
+@queue_router.post("/bulk-action/preview")
+async def preview_task_bulk_action(
+    data: TaskBulkActionSelection,
+    db: AsyncSession = Depends(get_db),
+    current_user: User = Depends(
+        require_any_permission(
+            PERM_DESIGN_TASK_CHANGE_STATUS,
+            PERM_PRODUCTION_TASK_CHANGE_STATUS,
+            PERM_INSTALLATION_TASK_CHANGE_STATUS,
+        )
+    ),
+):
+    required_permission = _TASK_CHANGE_STATUS_PERMISSIONS[data.task_type]
+    if not _user_has_permission(current_user, required_permission):
+        raise HTTPException(
+            status_code=403,
+            detail=f"当前账号没有{_TASK_LABELS[data.task_type]}任务状态变更权限",
+        )
+    return success(await _preview_task_bulk_action(db, current_user, data))
+
+
+@queue_router.post("/bulk-action")
+async def perform_task_bulk_action(
+    selection: str = Form(...),
+    skip_materials: bool = Form(False),
+    reason: str | None = Form(None),
+    files: list[UploadFile] = File(default=[]),
+    db: AsyncSession = Depends(get_db),
+    current_user: User = Depends(
+        require_any_permission(
+            PERM_DESIGN_TASK_CHANGE_STATUS,
+            PERM_PRODUCTION_TASK_CHANGE_STATUS,
+            PERM_INSTALLATION_TASK_CHANGE_STATUS,
+        )
+    ),
+):
+    try:
+        data = TaskBulkActionSelection.model_validate_json(selection)
+    except ValidationError as exc:
+        raise HTTPException(status_code=422, detail="批量任务选择数据无效") from exc
+
+    required_permission = _TASK_CHANGE_STATUS_PERMISSIONS[data.task_type]
+    if not _user_has_permission(current_user, required_permission):
+        raise HTTPException(
+            status_code=403,
+            detail=f"当前账号没有{_TASK_LABELS[data.task_type]}任务状态变更权限",
+        )
+
+    selected_files = list(files or [])
+    clean_reason = (reason or "").strip()
+    if data.action == "start":
+        if selected_files or skip_materials:
+            raise HTTPException(status_code=422, detail="开始任务不需要上传或跳过完成资料")
+    elif skip_materials:
+        if selected_files:
+            raise HTTPException(status_code=422, detail="已选择跳过资料，不能同时上传文件")
+        if not clean_reason:
+            raise HTTPException(status_code=422, detail="请填写跳过完成资料的原因")
+    elif not selected_files:
+        raise HTTPException(status_code=422, detail="请上传完成资料，或填写原因后选择跳过")
+    elif len(selected_files) > _TASK_BULK_MAX_UPLOAD_ITEMS:
+        raise HTTPException(
+            status_code=422,
+            detail=f"每次最多选择 {_TASK_BULK_MAX_UPLOAD_ITEMS} 个完成资料文件",
+        )
+
+    preview = await _preview_task_bulk_action(db, current_user, data)
+    eligible_item_count = preview["eligible_item_count"]
+    if eligible_item_count == 0 or preview["blocked_item_count"]:
+        await db.rollback()
+        return {
+            "code": 40001,
+            "message": "所选明细状态已变化或存在操作限制，批量操作未执行，请刷新任务列表后重试",
+            "data": preview,
+        }
+
+    if data.action == "complete" and selected_files:
+        if eligible_item_count > _TASK_BULK_MAX_UPLOAD_ITEMS:
+            raise HTTPException(
+                status_code=422,
+                detail=f"共享资料上传每次最多完成 {_TASK_BULK_MAX_UPLOAD_ITEMS} 条明细；请缩小选择或改为填写原因后跳过资料",
+            )
+        upload_size = sum(int(getattr(file, "size", 0) or 0) for file in selected_files)
+        if upload_size * eligible_item_count > _TASK_BULK_MAX_STORED_BYTES:
+            raise HTTPException(
+                status_code=413,
+                detail="资料复制到每条明细后将超过 200MB，请减少文件或缩小本次选择范围",
+            )
+
+    target_status = _TASK_BULK_TARGETS[data.task_type][data.action]
+    service_class = {
+        "design": DesignTaskService,
+        "production": ProductionTaskService,
+        "installation": InstallationTaskService,
+    }[data.task_type]
+    stored_paths: list[str] = []
+    operated_by_name = current_user.real_name or current_user.username
+    try:
+        for group in preview["groups"]:
+            eligible = group["eligible"]
+            if not eligible:
+                continue
+
+            task_id = _uuid.UUID(group["task_id"])
+            service = service_class(db, current_user)
+            if data.action == "start" or skip_materials:
+                await service.change_status(
+                    task_id,
+                    target_status,
+                    current_user.id,
+                    "任务列表批量开始" if data.action == "start" else clean_reason,
+                    [item["order_item_id"] for item in eligible],
+                )
+                continue
+
+            for item in eligible:
+                item_id = item["order_item_id"]
+                await service.change_status(
+                    task_id,
+                    target_status,
+                    current_user.id,
+                    clean_reason or "任务列表批量完成",
+                    [item_id],
+                )
+                if selected_files:
+                    for file in selected_files:
+                        await file.seek(0)
+                    _, item_paths = await OrderTaskAttachmentService(db).upload_many_for_item(
+                        order_id=_uuid.UUID(group["order_id"]),
+                        stage=data.task_type,
+                        task_id=task_id,
+                        order_item_id=_uuid.UUID(item_id),
+                        files=selected_files,
+                        uploaded_by=current_user.id,
+                        uploaded_by_name=operated_by_name,
+                        viewer=current_user,
+                        authorization_permission=required_permission,
+                    )
+                    stored_paths.extend(item_paths)
+
+        return success({
+            "task_type": data.task_type,
+            "action": data.action,
+            "task_count": sum(bool(group["eligible"]) for group in preview["groups"]),
+            "affected_item_count": eligible_item_count,
+        })
+    except ValueError as exc:
+        await db.rollback()
+        for stored_path in stored_paths:
+            path = Path(stored_path)
+            if path.is_file():
+                path.unlink()
+        return {"code": 40001, "message": str(exc), "data": None}
+    except Exception:
+        await db.rollback()
+        for stored_path in stored_paths:
+            path = Path(stored_path)
+            if path.is_file():
+                path.unlink()
+        raise
 
 
 @queue_router.get("/assignee-options")

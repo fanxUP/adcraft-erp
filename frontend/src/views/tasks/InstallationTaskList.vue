@@ -20,7 +20,10 @@
       <el-button style="margin-left: 12px" @click="fetchData" type="primary">搜索</el-button>
     </div>
 
-          <el-table :data="list" v-loading="loading" stripe style="margin-top: 16px">
+    <TaskListBulkActions task-type="installation" :selected-tasks="selectedTasks" @updated="fetchData" />
+
+    <el-table ref="tableRef" :data="list" v-loading="loading" stripe style="margin-top: 16px" @selection-change="handleSelectionChange">
+        <el-table-column v-if="canChangeStatus" type="selection" width="48" />
         <el-table-column label="创建时间" width="160">
           <template #default="{ row }">{{ formatDate(row.created_at) }}</template>
         </el-table-column>
@@ -72,20 +75,30 @@ import { computed, ref, onMounted } from 'vue'
 import { getInstallationTasks } from '@/api/tasks'
 import { InstallationTaskResponse } from '@/types/api'
 import { ProgressBar, StatusTag } from '@/components/ui'
+import TaskListBulkActions from '@/components/tasks/TaskListBulkActions.vue'
 import { useAuthStore } from '@/stores/auth'
 
 const authStore = useAuthStore()
 const canViewOutsourceTask = computed(() => authStore.hasPermission('outsource_task:read'))
+const canChangeStatus = computed(() => authStore.hasPermission('installation_task:change_status'))
 
 const loading = ref(false)
 const list = ref<InstallationTaskResponse[]>([])
+const selectedTasks = ref<InstallationTaskResponse[]>([])
+const tableRef = ref()
 const total = ref(0)
 const page = ref(1)
 const pageSize = ref(20)
 const filterStatus = ref('')
 const filterOutsourced = ref('')
 
+function handleSelectionChange(rows: InstallationTaskResponse[]) {
+  selectedTasks.value = rows
+}
+
 async function fetchData() {
+  selectedTasks.value = []
+  tableRef.value?.clearSelection()
   loading.value = true
   try {
     const data = await getInstallationTasks({ page: page.value, page_size: pageSize.value, status: filterStatus.value || undefined, outsourced: canViewOutsourceTask.value && filterOutsourced.value !== '' ? filterOutsourced.value === 'true' : undefined })

@@ -18,7 +18,10 @@
       <el-button style="margin-left: 12px" @click="fetchData" type="primary">搜索</el-button>
     </div>
 
-          <el-table :data="list" v-loading="loading" stripe style="margin-top: 16px">
+    <TaskListBulkActions task-type="design" :selected-tasks="selectedTasks" @updated="fetchData" />
+
+    <el-table ref="tableRef" :data="list" v-loading="loading" stripe style="margin-top: 16px" @selection-change="handleSelectionChange">
+        <el-table-column v-if="canChangeStatus" type="selection" width="48" />
         <el-table-column label="创建时间" width="160">
           <template #default="{ row }">{{ formatDate(row.created_at) }}</template>
         </el-table-column>
@@ -70,20 +73,30 @@ import { computed, ref, onMounted } from 'vue'
 import { getDesignTasks } from '@/api/tasks'
 import { DesignTaskResponse } from '@/types/api'
 import { ProgressBar, StatusTag } from '@/components/ui'
+import TaskListBulkActions from '@/components/tasks/TaskListBulkActions.vue'
 import { useAuthStore } from '@/stores/auth'
 
 const authStore = useAuthStore()
 const canViewOutsourceTask = computed(() => authStore.hasPermission('outsource_task:read'))
+const canChangeStatus = computed(() => authStore.hasPermission('design_task:change_status'))
 
 const loading = ref(false)
 const list = ref<DesignTaskResponse[]>([])
+const selectedTasks = ref<DesignTaskResponse[]>([])
+const tableRef = ref()
 const total = ref(0)
 const page = ref(1)
 const pageSize = ref(20)
 const filterStatus = ref('')
 const filterOutsourced = ref('')
 
+function handleSelectionChange(rows: DesignTaskResponse[]) {
+  selectedTasks.value = rows
+}
+
 async function fetchData() {
+  selectedTasks.value = []
+  tableRef.value?.clearSelection()
   loading.value = true
   try {
     const data = await getDesignTasks({ page: page.value, page_size: pageSize.value, status: filterStatus.value || undefined, outsourced: canViewOutsourceTask.value && filterOutsourced.value !== '' ? filterOutsourced.value === 'true' : undefined })

@@ -36,6 +36,66 @@ export interface TaskStatusChangeInput {
   order_item_ids: string[]
 }
 
+export interface TaskBulkActionSelection {
+  task_type: TaskType
+  action: 'start' | 'complete'
+  entries: Array<{
+    task_id: string
+    order_item_ids: string[]
+  }>
+}
+
+export interface TaskBulkActionItemPreview {
+  order_item_id: string
+  item_name: string
+  current_status_label?: string | null
+  reason?: string
+}
+
+export interface TaskBulkActionGroupPreview {
+  task_id: string
+  task_no: string
+  project_name: string
+  eligible: TaskBulkActionItemPreview[]
+  blocked: TaskBulkActionItemPreview[]
+}
+
+export interface TaskBulkActionPreview {
+  task_type: TaskType
+  action: 'start' | 'complete'
+  target_status: string
+  groups: TaskBulkActionGroupPreview[]
+  eligible_item_count: number
+  blocked_item_count: number
+}
+
+export interface TaskBulkActionResult {
+  task_type: TaskType
+  action: 'start' | 'complete'
+  task_count: number
+  affected_item_count: number
+}
+
+export function previewTaskBulkAction(data: TaskBulkActionSelection) {
+  return post<TaskBulkActionPreview>('/task-queue/bulk-action/preview', data)
+}
+
+export function performTaskBulkAction(
+  data: TaskBulkActionSelection,
+  files: File[] = [],
+  skipMaterials = false,
+  reason = '',
+) {
+  const form = new FormData()
+  form.append('selection', JSON.stringify(data))
+  form.append('skip_materials', String(skipMaterials))
+  if (reason.trim()) form.append('reason', reason.trim())
+  files.forEach(file => form.append('files', file))
+  return post<TaskBulkActionResult>('/task-queue/bulk-action', form, {
+    headers: { 'Content-Type': 'multipart/form-data' },
+  })
+}
+
 /** Complete exactly one order item and optionally attach its completion materials. */
 export function completeTaskItem(
   taskType: TaskType,

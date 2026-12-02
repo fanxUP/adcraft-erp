@@ -1,5 +1,6 @@
 from datetime import datetime, timezone
 from typing import Annotated, Literal
+from uuid import UUID
 
 from pydantic import BaseModel, BeforeValidator, Field, model_validator
 
@@ -323,6 +324,30 @@ class TaskStatusChange(BaseModel):
     reason: str | None = None
     order_item_ids: list[str] = Field(min_length=1, max_length=100)
     assigned_to: str | None = None
+
+
+class TaskBulkActionEntry(BaseModel):
+    task_id: UUID
+    order_item_ids: list[UUID] = Field(min_length=1, max_length=100)
+
+
+class TaskBulkActionSelection(BaseModel):
+    task_type: TaskType
+    action: Literal["start", "complete"]
+    entries: list[TaskBulkActionEntry] = Field(min_length=1, max_length=100)
+
+    @model_validator(mode="after")
+    def validate_selection(self):
+        task_ids = [entry.task_id for entry in self.entries]
+        if len(task_ids) != len(set(task_ids)):
+            raise ValueError("同一任务不能重复选择")
+
+        item_ids = [item_id for entry in self.entries for item_id in entry.order_item_ids]
+        if len(item_ids) > 100:
+            raise ValueError("单次最多操作 100 条订单明细")
+        if len(item_ids) != len(set(item_ids)):
+            raise ValueError("同一订单明细不能重复选择")
+        return self
 
 
 class TaskItemRollbackRequest(BaseModel):
