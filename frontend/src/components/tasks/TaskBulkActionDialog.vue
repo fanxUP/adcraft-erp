@@ -15,13 +15,17 @@
         show-icon
       >
         <template #title>
-          本次可{{ actionLabel }} {{ eligibleItemCount }} 条明细
+          可操作 {{ eligibleItemCount }} 条，已勾选 {{ selectedEligibleItemCount }} 条
         </template>
-        {{ blockedItemCount ? `${blockedItemCount} 条受限明细不会执行。` : '请核对任务明细后确认。' }}
+        {{ `${eligibleItemCount - selectedEligibleItemCount} 条可操作明细未勾选，不会执行。` }}
+        {{ blockedItemCount ? `${blockedItemCount} 条已完成、未关联或不满足操作条件的明细不可勾选。` : '仅处理下方勾选的明细。' }}
       </el-alert>
       <el-alert v-else type="error" :closable="false" show-icon>
         <template #title>当前没有可{{ actionLabel }}的明细</template>
         请查看下方原因并处理后重新选择。
+      </el-alert>
+      <el-alert v-if="selectedEligibleItemCount > 100" type="warning" :closable="false" show-icon>
+        单次最多处理 100 条明细，请取消勾选部分明细后再继续。
       </el-alert>
 
       <div class="preview-groups" aria-label="批量操作预览">
@@ -30,16 +34,23 @@
             <strong>{{ group.task_no }}</strong>
             <span v-if="group.project_name">{{ group.project_name }}</span>
             <div class="preview-counts">
-              <el-tag v-if="group.eligible.length" type="success" size="small">可操作 {{ group.eligible.length }}</el-tag>
+              <el-tag v-if="group.eligible.length" type="success" size="small">可操作 {{ group.eligible.length }} / 已选 {{ selectedCountForGroup(group) }}</el-tag>
               <el-tag v-if="group.blocked.length" type="danger" size="small">受限 {{ group.blocked.length }}</el-tag>
             </div>
           </div>
 
           <div v-if="group.eligible.length" class="preview-item-list">
-            <div v-for="item in group.eligible" :key="`ok-${item.order_item_id}`" class="preview-item is-eligible">
+            <label v-for="item in group.eligible" :key="`ok-${item.order_item_id}`" class="preview-item is-eligible selectable">
+              <input
+                v-model="selectedEligibleKeys"
+                type="checkbox"
+                :value="selectionKey(group.task_id, item.order_item_id)"
+                :disabled="previewLoading || submitting"
+                :aria-label="`选择明细：${item.item_name}`"
+              />
               <span class="preview-item-name">{{ item.item_name }}</span>
               <span class="preview-item-state">{{ item.current_status_label || '可操作' }} → {{ targetLabel }}</span>
-            </div>
+            </label>
           </div>
 
           <div v-if="group.blocked.length" class="preview-item-list">
@@ -52,7 +63,7 @@
         </section>
       </div>
 
-      <section v-if="action === 'complete' && eligibleItemCount" class="completion-materials">
+      <section v-if="action === 'complete' && selectedEligibleItemCount" class="completion-materials">
         <h3>完成资料</h3>
         <el-radio-group v-model="completionMode" :disabled="submitting" aria-label="完成资料处理方式">
           <el-radio label="upload">上传资料并归档</el-radio>
@@ -60,7 +71,7 @@
         </el-radio-group>
 
         <template v-if="completionMode === 'upload'">
-          <p class="materials-hint">所选资料会复制并关联到每条可完成的明细。</p>
+          <p class="materials-hint">所选资料会复制并关联到每条已勾选的可完成明细。</p>
           <div class="file-picker-row">
             <el-button :disabled="submitting" @click="fileInput?.click()">选择完成资料</el-button>
             <span>{{ taskType === 'installation' ? '现场仅支持 JPG、PNG、WEBP、MP4、WEBM、MOV' : '支持图片、视频、PDF、Word、Excel、CAD 和压缩包' }}，每组最多 20 个文件</span>
@@ -84,17 +95,17 @@
           </div>
           <div v-else class="empty-files">尚未选择资料</div>
           <el-alert
-            v-if="eligibleItemCount > maxUploadItems || replicatedBytes > maxStoredBytes"
+            v-if="selectedEligibleItemCount > maxUploadItems || replicatedBytes > maxStoredBytes"
             class="upload-limit-alert"
             type="warning"
             :closable="false"
             show-icon
           >
-            <template #title>当前选择超出共享资料限制</template>
+            <template #title>当前勾选明细超出共享资料限制</template>
             上传资料时最多处理 {{ maxUploadItems }} 条明细，复制后的资料总量不能超过 200MB。请缩小选择，或改为填写原因并跳过资料。
           </el-alert>
           <p v-else-if="selectedFiles.length" class="materials-hint">
-            预计归档 {{ formatAttachmentSize(replicatedBytes) }}（{{ selectedFiles.length }} 个文件 × {{ eligibleItemCount }} 条明细）。
+            预计归档 {{ formatAttachmentSize(replicatedBytes) }}（{{ selectedFiles.length }} 个文件 × {{ selectedEligibleItemCount }} 条勾选明细）。
           </p>
         </template>
 
@@ -154,11 +165,17 @@ const props = defineProps<{
 
 const emit = defineEmits<{
   'update:modelValue': [value: boolean]
-  confirm: [files: File[], skipMaterials: boolean, reason: string]
+  confirm: [
+    files: File[],
+    skipMaterials: boolean,
+    reason: string,
+    selectedItems: Array<{ task_id: string; order_item_id: string }>,
+  ]
 }>()
 
 const fileInput = ref<HTMLInputElement | null>(null)
 const selectedFiles = ref<File[]>([])
+const selectedEligibleKeys = ref<string[]>([])
 const completionMode = ref<'upload' | 'skip'>('upload')
 const skipReason = ref('')
 const maxStoredBytes = 200 * 1024 * 1024
@@ -173,35 +190,54 @@ const targetLabel = computed(() => props.action === 'start'
   ? `${stageLabel.value}中`
   : `${stageLabel.value}完成`)
 const eligibleItemCount = computed(() => props.groups.reduce((sum, group) => sum + group.eligible.length, 0))
+const selectedEligibleItemCount = computed(() => {
+  const selected = new Set(selectedEligibleKeys.value)
+  return props.groups.reduce((sum, group) => sum + group.eligible.filter(
+    item => selected.has(selectionKey(group.task_id, item.order_item_id)),
+  ).length, 0)
+})
 const blockedItemCount = computed(() => props.groups.reduce((sum, group) => sum + group.blocked.length, 0))
 const maxUploadItems = computed(() => props.taskType === 'installation'
   ? INSTALLATION_MEDIA_MAX_BATCH
   : TASK_ATTACHMENT_MAX_BATCH)
-const replicatedBytes = computed(() => selectedFiles.value.reduce((sum, file) => sum + file.size, 0) * eligibleItemCount.value)
+const replicatedBytes = computed(() => selectedFiles.value.reduce((sum, file) => sum + file.size, 0) * selectedEligibleItemCount.value)
 const accept = computed(() => props.taskType === 'installation'
   ? INSTALLATION_MEDIA_ACCEPT
   : TASK_ATTACHMENT_ACCEPT)
 const canConfirm = computed(() => {
-  if (!eligibleItemCount.value || props.previewLoading || props.submitting) return false
+  if (!selectedEligibleItemCount.value || props.previewLoading || props.submitting) return false
+  if (selectedEligibleItemCount.value > 100) return false
   if (props.action === 'start') return true
   if (completionMode.value === 'skip') return Boolean(skipReason.value.trim())
   return selectedFiles.value.length > 0
-    && eligibleItemCount.value <= maxUploadItems.value
+    && selectedEligibleItemCount.value <= maxUploadItems.value
     && replicatedBytes.value <= maxStoredBytes
 })
 const confirmLabel = computed(() => props.action === 'start'
-  ? `确认开始 ${eligibleItemCount.value} 条明细`
+  ? `确认开始 ${selectedEligibleItemCount.value} 条明细`
   : completionMode.value === 'skip'
-    ? `确认跳过资料并完成 ${eligibleItemCount.value} 条`
-    : `上传资料并完成 ${eligibleItemCount.value} 条`)
+    ? `确认跳过资料并完成 ${selectedEligibleItemCount.value} 条`
+    : `上传资料并完成 ${selectedEligibleItemCount.value} 条`)
 
 watch(() => [props.modelValue, props.action] as const, ([visible]) => {
   if (visible) {
     selectedFiles.value = []
+    selectedEligibleKeys.value = props.groups.flatMap(group => group.eligible.map(
+      item => selectionKey(group.task_id, item.order_item_id),
+    ))
     completionMode.value = 'upload'
     skipReason.value = ''
   }
-})
+}, { immediate: true })
+
+function selectionKey(taskId: string, orderItemId: string) {
+  return `${taskId}:${orderItemId}`
+}
+
+function selectedCountForGroup(group: TaskBulkActionGroupPreview) {
+  const selected = new Set(selectedEligibleKeys.value)
+  return group.eligible.filter(item => selected.has(selectionKey(group.task_id, item.order_item_id))).length
+}
 
 function fileKey(file: File) {
   return `${file.name}-${file.size}-${file.lastModified}`
@@ -242,15 +278,18 @@ function removeFile(file: File) {
 
 function submit() {
   if (!canConfirm.value) return
+  const selectedItems = props.groups.flatMap(group => group.eligible
+    .filter(item => selectedEligibleKeys.value.includes(selectionKey(group.task_id, item.order_item_id)))
+    .map(item => ({ task_id: group.task_id, order_item_id: item.order_item_id })))
   if (props.action === 'start') {
-    emit('confirm', [], false, '')
+    emit('confirm', [], false, '', selectedItems)
     return
   }
   if (completionMode.value === 'skip') {
-    emit('confirm', [], true, skipReason.value.trim())
+    emit('confirm', [], true, skipReason.value.trim(), selectedItems)
     return
   }
-  emit('confirm', [...selectedFiles.value], false, '')
+  emit('confirm', [...selectedFiles.value], false, '', selectedItems)
 }
 </script>
 
@@ -287,6 +326,12 @@ function submit() {
   font-size: 13px;
   line-height: 1.45;
 }
+.preview-item.selectable {
+  grid-template-columns: 18px minmax(120px, 1fr) auto;
+  align-items: center;
+  cursor: pointer;
+}
+.preview-item.selectable input { margin: 0; accent-color: var(--el-color-primary); }
 .preview-item-name { color: var(--ad-text, #303133); overflow-wrap: anywhere; }
 .preview-item-state { color: var(--ad-text-secondary, #606266); }
 .preview-item-reason { grid-column: 1 / -1; color: var(--el-color-danger); }
@@ -322,6 +367,8 @@ function submit() {
 .skip-reason-field label span { color: var(--el-color-danger); }
 @media (max-width: 640px) {
   .preview-item { grid-template-columns: 1fr; }
+  .preview-item.selectable { grid-template-columns: 18px minmax(0, 1fr); }
+  .preview-item.selectable .preview-item-state { grid-column: 2; }
   .preview-item-reason { grid-column: auto; }
 }
 </style>
