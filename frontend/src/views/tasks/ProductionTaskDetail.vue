@@ -59,6 +59,7 @@
         @rollback="handleRollback"
         @complete="handleItemCompletion"
         @outsource-changed="fetchTask"
+        @status-bulk-updated="fetchTask"
       />
 
       <OrderTaskAttachments

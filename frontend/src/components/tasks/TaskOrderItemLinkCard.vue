@@ -17,7 +17,7 @@
       <div id="order-item-section-title" class="section-heading">
         <div class="section-heading-main">
           <span>订单明细</span>
-          <span class="section-note">点击每条明细的操作按钮，只改变当前明细</span>
+          <span class="section-note">{{ canUseStatusBulkActions ? '支持逐条操作，也可勾选明细后批量开始或完成' : '点击每条明细的操作按钮，只改变当前明细' }}</span>
         </div>
         <div class="section-heading-actions">
           <el-button v-if="canViewOutsourceTask" text type="primary" size="small" @click="goToOutsourceList">外协任务管理</el-button>
@@ -57,6 +57,31 @@
           <el-option label="已完成" value="completed" />
           <el-option label="我的明细" value="mine" />
         </el-select>
+      </div>
+      <div v-if="canUseStatusBulkActions" class="item-bulk-status-toolbar" data-ai-target="task-item-bulk-status" aria-label="订单明细批量状态操作">
+        <div class="item-bulk-status-toolbar-main">
+          <strong>批量变更状态</strong>
+          <span>仅处理勾选的本任务已关联、未完成明细；单次最多 100 条</span>
+        </div>
+        <div class="item-bulk-status-toolbar-actions">
+          <span>{{ selectedStatusItemIds.length ? `已选 ${selectedStatusItemIds.length} 条` : '请勾选订单明细' }}</span>
+          <el-button
+            :loading="bulkPreviewAction === 'start'"
+            :disabled="!selectedStatusItemIds.length || selectedStatusItemIds.length > 100 || taskBulkBusy || changing || reassigning || outsourceSaving || Boolean(actionLoadingId)"
+            @click="prepareStatusBulkAction('start')"
+          >
+            批量开始
+          </el-button>
+          <el-button
+            type="success"
+            plain
+            :loading="bulkPreviewAction === 'complete'"
+            :disabled="!selectedStatusItemIds.length || selectedStatusItemIds.length > 100 || taskBulkBusy || changing || reassigning || outsourceSaving || Boolean(actionLoadingId)"
+            @click="prepareStatusBulkAction('complete')"
+          >
+            批量完成
+          </el-button>
+        </div>
       </div>
       <div v-if="items.length" class="selection-context-note">
         <span>显示 {{ filteredItems.length }} / {{ items.length }} 条明细</span>
@@ -105,7 +130,7 @@
       </div>
 
       <div v-if="selectionEnabled && items.length" class="selection-context-note">
-        <span>{{ canBackfillHistoricalItems ? '勾选用于补录历史明细关联。' : '勾选仅用于批量改派，不用于变更状态。' }}</span>
+        <span>{{ selectionHint }}</span>
         <span v-if="selectedItemIds.length">已选 {{ selectedItemIds.length }} 条</span>
       </div>
 
@@ -157,8 +182,8 @@
                 class="item-table-checkbox"
                 type="checkbox"
                 :value="item.id"
-                :disabled="changing || reassigning || outsourceSaving || !canSelect(item)"
-                :aria-label="`选择订单明细 ${item.item_name} ${canBackfillHistoricalItems ? '用于补录历史关联' : '用于改派'}`"
+                :disabled="changing || reassigning || outsourceSaving || taskBulkBusy || !canSelect(item)"
+                :aria-label="`选择订单明细 ${item.item_name}，${selectionHint}`"
                 @click.stop
               />
             </span>
@@ -293,6 +318,16 @@
     :loading="props.changing"
     @submit="handleCompletionSubmit"
   />
+  <TaskBulkActionDialog
+    v-if="bulkDialogVisible"
+    v-model="bulkDialogVisible"
+    :task-type="props.taskType"
+    :action="bulkAction"
+    :groups="bulkPreviewGroups"
+    :preview-loading="bulkPreviewLoading"
+    :submitting="bulkSubmitting"
+    @confirm="confirmStatusBulkAction"
+  />
   <TaskOutsourceDialogs v-if="canViewOutsourceTask"
     :key="`${taskType}:${taskId}:${orderId}`"
     :task-type="taskType" :task-id="taskId" :order-id="orderId" :project-name="projectName"
@@ -304,7 +339,7 @@
 </template>
 
 <script setup lang="ts">
-import { computed, onBeforeUnmount, ref, watch } from 'vue'
+import { computed, defineAsyncComponent, onBeforeUnmount, ref, watch } from 'vue'
 import { useRouter } from 'vue-router'
 import { ElMessage, ElMessageBox } from 'element-plus'
 import {
@@ -313,11 +348,14 @@ import {
   linkHistoricalDesignTaskItems,
   linkHistoricalInstallationTaskItems,
   linkHistoricalProductionTaskItems,
+  performTaskBulkAction,
+  previewTaskBulkAction,
   reassignDesignTaskItems,
   reassignInstallationTaskItems,
   reassignProductionTaskItems,
 } from '@/api/tasks'
 import type { TaskAssigneeOption, TaskItemAction, TaskOrderItemOption, TaskType } from '@/types/api'
+import type { TaskBulkActionGroupPreview, TaskBulkActionSelection } from '@/api/tasks'
 import type { OutsourceOrderItemSummary, OutsourceOrderItemSummaryResponse } from '@/types/api'
 import { getOutsourceOrderItemsSummary } from '@/api/outsource'
 import { formatApiError } from '@/api/requestContract'
@@ -331,6 +369,7 @@ import { formatMoney } from '@/utils/format'
 import { buildTaskItemSections, filterTaskItems } from '@/utils/taskDetailPresentation'
 import type { TaskItemFilter, TaskItemScope } from '@/utils/taskDetailPresentation'
 
+const TaskBulkActionDialog = defineAsyncComponent(() => import('@/components/tasks/TaskBulkActionDialog.vue'))
 const authStore = useAuthStore()
 const router = useRouter()
 
@@ -359,6 +398,7 @@ const emit = defineEmits<{
   change: [status: string, orderItemIds: string[], reason?: string]
   rollback: [targetStage: 'design' | 'production', orderItemIds: string[], reason?: string]
   complete: [orderItemId: string, files: File[], skipped: boolean]
+  statusBulkUpdated: []
   outsourceChanged: []
 }>()
 
@@ -372,6 +412,12 @@ const assigneeOptions = ref<TaskAssigneeOption[]>([])
 const assigneeOptionsLoading = ref(false)
 const assigneeTargetUserId = ref<string | null>(null)
 const reassigning = ref(false)
+const bulkDialogVisible = ref(false)
+const bulkPreviewLoading = ref(false)
+const bulkSubmitting = ref(false)
+const bulkPreviewAction = ref<'start' | 'complete' | null>(null)
+const bulkAction = ref<'start' | 'complete'>('start')
+const bulkPreviewGroups = ref<TaskBulkActionGroupPreview[]>([])
 const actionLoadingId = ref<string | null>(null)
 const completionDialogVisible = ref(false)
 const completionItem = ref<TaskOrderItemOption | null>(null)
@@ -428,6 +474,7 @@ const canCreateOutsourceTask = computed(() => canViewOutsourceTask.value && auth
 const canViewOutsourceVendor = computed(() => authStore.hasPermission('outsource_vendor:read'))
 const canViewOutsourceCost = computed(() => canViewOutsourceTask.value && authStore.hasPermission('finance:view_cost'))
 const canManageTaskItems = computed(() => authStore.hasPermission(`${props.taskType}_task:assign`))
+const canChangeTaskStatus = computed(() => authStore.hasPermission(`${props.taskType}_task:change_status`))
 const linkedItemIds = computed(() => {
   if (props.currentItemIds?.length) return props.currentItemIds
   return props.currentItemId ? [props.currentItemId] : []
@@ -441,7 +488,22 @@ const canBackfillHistoricalItems = computed(() => (
   && historicalBackfillStatuses[props.taskType]?.includes(props.currentStatus)
   && authStore.hasPermission(`${props.taskType}_task:update`)
 ))
-const selectionEnabled = computed(() => canManageTaskItems.value || canBackfillHistoricalItems.value)
+const canUseStatusBulkActions = computed(() => canChangeTaskStatus.value && !isHistoricalReadOnly.value)
+const selectionEnabled = computed(() => canManageTaskItems.value || canBackfillHistoricalItems.value || canUseStatusBulkActions.value)
+const taskBulkBusy = computed(() => bulkPreviewLoading.value || bulkSubmitting.value)
+const selectedStatusItemIds = computed(() => items.value
+  .filter(item => (
+    selectedItemIds.value.includes(item.id)
+    && item.is_linked
+    && !['completed', 'confirmed', 'cancelled', 'rolled_back'].includes(item.task_status || '')
+  ))
+  .map(item => item.id))
+const selectionHint = computed(() => {
+  if (canBackfillHistoricalItems.value) return '勾选用于补录历史明细关联，不会改变任务状态。'
+  if (canUseStatusBulkActions.value && canManageTaskItems.value) return '勾选本任务已关联、未完成明细，可批量变更状态或改派执行人。'
+  if (canUseStatusBulkActions.value) return '勾选本任务已关联、未完成明细，可批量开始或完成。'
+  return '勾选仅用于批量改派；批量变更状态需要任务状态变更权限。'
+})
 
 function summaryFor(item: TaskOrderItemOption) {
   return outsourceByItem.value.get(item.id)
@@ -515,7 +577,12 @@ function itemAssigneeLabel(item: TaskOrderItemOption) {
 }
 
 function canSelect(item: TaskOrderItemOption) {
-  return isTaskOrderItemSelectable(item)
+  if (!isTaskOrderItemSelectable(item)) return false
+  if (canBackfillHistoricalItems.value) return true
+  if (canUseStatusBulkActions.value) {
+    return item.is_linked && !['completed', 'confirmed', 'cancelled', 'rolled_back'].includes(item.task_status || '')
+  }
+  return true
 }
 
 function itemActions(item: TaskOrderItemOption) {
@@ -680,6 +747,83 @@ async function handleAddHistoricalItems() {
   }
 }
 
+async function prepareStatusBulkAction(action: 'start' | 'complete') {
+  if (!canUseStatusBulkActions.value || !selectedStatusItemIds.value.length || taskBulkBusy.value) return
+  if (selectedStatusItemIds.value.length > 100) {
+    ElMessage.warning('单次最多处理 100 条订单明细，请减少勾选后重试')
+    return
+  }
+  if (props.changing || reassigning.value || outsourceSaving.value || actionLoadingId.value) return
+
+  bulkAction.value = action
+  bulkPreviewAction.value = action
+  bulkPreviewLoading.value = true
+  try {
+    const selection: TaskBulkActionSelection = {
+      task_type: props.taskType,
+      action,
+      entries: [{ task_id: props.taskId, order_item_ids: [...selectedStatusItemIds.value] }],
+    }
+    const preview = await previewTaskBulkAction(selection)
+    bulkPreviewGroups.value = preview.groups
+    bulkDialogVisible.value = true
+  } catch (cause) {
+    ElMessage.error(formatApiError(cause, '批量预览失败，请刷新任务明细后重试'))
+  } finally {
+    bulkPreviewLoading.value = false
+    bulkPreviewAction.value = null
+  }
+}
+
+async function confirmStatusBulkAction(
+  files: File[],
+  skipMaterials: boolean,
+  reason: string,
+  selectedItems: Array<{ task_id: string; order_item_id: string }>,
+) {
+  const taskId = props.taskId
+  const eligibleIds = new Set(bulkPreviewGroups.value.flatMap(group => group.eligible.map(item => item.order_item_id)))
+  const orderItemIds = [...new Set(selectedItems
+    .filter(item => item.task_id === taskId && eligibleIds.has(item.order_item_id))
+    .map(item => item.order_item_id))]
+  if (!orderItemIds.length) return
+  if (orderItemIds.length > 100) {
+    ElMessage.warning('单次最多处理 100 条订单明细，请减少勾选后重试')
+    return
+  }
+
+  const selection: TaskBulkActionSelection = {
+    task_type: props.taskType,
+    action: bulkAction.value,
+    entries: [{ task_id: taskId, order_item_ids: orderItemIds }],
+  }
+  bulkSubmitting.value = true
+  try {
+    const result = await performTaskBulkAction(selection, files, skipMaterials, reason)
+    const blockedCount = bulkPreviewGroups.value.reduce((count, group) => count + group.blocked.length, 0)
+    const previewEligibleCount = bulkPreviewGroups.value.reduce((count, group) => count + group.eligible.length, 0)
+    const unselectedCount = previewEligibleCount - orderItemIds.length
+    const unchanged = [
+      unselectedCount ? `${unselectedCount} 条未勾选可操作明细未变更` : '',
+      blockedCount ? `${blockedCount} 条已完成或受限明细未处理` : '',
+    ].filter(Boolean).join('；')
+    ElMessage.success(`已${bulkAction.value === 'start' ? '开始' : '完成'} ${result.affected_item_count} 条勾选明细${unchanged ? `；${unchanged}` : ''}`)
+    bulkDialogVisible.value = false
+    selectedItemIds.value = []
+    emit('statusBulkUpdated')
+    void import('@/stores/aiAssistantStore')
+      .then(({ useAiAssistantStore }) => useAiAssistantStore().notifyBusinessMutation())
+      .catch(() => undefined)
+  } catch (cause) {
+    ElMessage.error(formatApiError(cause, '批量操作未完成，状态可能已变化；明细将刷新，请重新选择'))
+    bulkDialogVisible.value = false
+    selectedItemIds.value = []
+    emit('statusBulkUpdated')
+  } finally {
+    bulkSubmitting.value = false
+  }
+}
+
 const reassignableSelectedItemIds = computed(() => items.value
   .filter(item => (
     selectedItemIds.value.includes(item.id)
@@ -790,7 +934,10 @@ onBeforeUnmount(() => { itemsRequestVersion++; outsourceRequestVersion++ })
 .outsource-total-note { margin-top: 10px; color: var(--ad-text-secondary); font-size: 12px; line-height: 1.6; }
 .section-heading-main { display: flex; align-items: center; gap: 10px; }
 .section-note { color: var(--ad-text-secondary); font-size: 12px; font-weight: 400; }
-.item-assignee-toolbar { display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: 10px 16px; margin-bottom: 10px; padding: 10px 12px; border: 1px solid var(--el-color-primary-light-7); border-radius: 6px; background: var(--el-color-primary-light-9); }
+.item-bulk-status-toolbar, .item-assignee-toolbar { display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: 10px 16px; margin-bottom: 10px; padding: 10px 12px; border: 1px solid var(--el-color-primary-light-7); border-radius: 6px; background: var(--el-color-primary-light-9); }
+.item-bulk-status-toolbar-main, .item-bulk-status-toolbar-actions { display: flex; align-items: center; flex-wrap: wrap; gap: 8px; }
+.item-bulk-status-toolbar-main strong { color: var(--ad-text); font-size: 13px; }
+.item-bulk-status-toolbar-main span, .item-bulk-status-toolbar-actions > span { color: var(--ad-text-secondary); font-size: 12px; }
 .item-assignee-toolbar-main, .item-assignee-toolbar-actions { display: flex; align-items: center; flex-wrap: wrap; gap: 8px; }
 .item-assignee-toolbar-label { color: var(--ad-text); font-size: 13px; font-weight: 600; }
 .item-assignee-select { width: 220px; }

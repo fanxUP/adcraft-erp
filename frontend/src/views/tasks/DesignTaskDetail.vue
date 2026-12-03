@@ -57,6 +57,7 @@
         @change="handleWorkflowChange"
         @complete="handleItemCompletion"
         @outsource-changed="fetchTask"
+        @status-bulk-updated="fetchTask"
       />
 
       <OrderTaskAttachments

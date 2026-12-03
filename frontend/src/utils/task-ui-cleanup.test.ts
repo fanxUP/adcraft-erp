@@ -193,6 +193,24 @@ describe('任务详情页界面收敛', () => {
     expect(source).toContain('仅用于批量改派')
   })
 
+  it('任务详情提供受权限和关联状态约束的批量开始/完成流程', () => {
+    const source = readSource('components/tasks/TaskOrderItemLinkCard.vue')
+    expect(source).toContain('canUseStatusBulkActions')
+    expect(source).toContain('previewTaskBulkAction')
+    expect(source).toContain('performTaskBulkAction')
+    expect(source).toContain('item.is_linked && ![\'completed\', \'confirmed\', \'cancelled\', \'rolled_back\']')
+    expect(source).toContain('批量开始')
+    expect(source).toContain('批量完成')
+
+    for (const relativePath of [
+      'views/tasks/DesignTaskDetail.vue',
+      'views/tasks/ProductionTaskDetail.vue',
+      'views/tasks/InstallationTaskDetail.vue',
+    ]) {
+      expect(readSource(relativePath)).toContain('@status-bulk-updated="fetchTask"')
+    }
+  })
+
   it('移动端状态变更只提交当前点击的订单明细', () => {
     const source = readSource('views/tasks/MobileInstallation.vue')
 

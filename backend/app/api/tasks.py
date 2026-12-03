@@ -786,7 +786,7 @@ async def perform_task_bulk_action(
         await db.rollback()
         return {
             "code": 40001,
-            "message": "所选明细状态已变化或存在操作限制，批量操作未执行，请刷新任务列表后重试",
+            "message": "所选明细状态已变化或存在操作限制，批量操作未执行，请刷新任务明细后重试",
             "data": preview,
         }
 
@@ -824,7 +824,7 @@ async def perform_task_bulk_action(
                     task_id,
                     target_status,
                     current_user.id,
-                    "任务列表批量开始" if data.action == "start" else clean_reason,
+                    "批量开始任务" if data.action == "start" else clean_reason,
                     [item["order_item_id"] for item in eligible],
                 )
                 continue
@@ -835,7 +835,7 @@ async def perform_task_bulk_action(
                     task_id,
                     target_status,
                     current_user.id,
-                    clean_reason or "任务列表批量完成",
+                    clean_reason or "批量完成任务",
                     [item_id],
                 )
                 if selected_files:

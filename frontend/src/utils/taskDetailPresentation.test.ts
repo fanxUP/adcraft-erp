@@ -10,11 +10,12 @@ import type { Component, VNode } from 'vue'
 import type { OutsourceOrderItemSummary, OutsourceOrderItemSummaryResponse, TaskOrderItemOption } from '@/types/api'
 import { buildTaskItemSections, filterTaskItems, taskCompletionSummary } from './taskDetailPresentation'
 
-const api = vi.hoisted(() => ({ options: vi.fn(), assignees: vi.fn(), confirm: vi.fn(), reassign: vi.fn(), activity: vi.fn(), summary: vi.fn(), records: vi.fn(), vendors: vi.fn(), send: vi.fn(), push: vi.fn(), permission: vi.fn<(permission: string) => boolean>(() => true) }))
+const api = vi.hoisted(() => ({ options: vi.fn(), assignees: vi.fn(), confirm: vi.fn(), reassign: vi.fn(), bulkPreview: vi.fn(), bulkPerform: vi.fn(), activity: vi.fn(), summary: vi.fn(), records: vi.fn(), vendors: vi.fn(), send: vi.fn(), push: vi.fn(), permission: vi.fn<(permission: string) => boolean>(() => true) }))
 vi.mock('@/api/outsource', () => ({ getOutsourceOrderItemsSummary: api.summary, getOutsourceTasks: api.records, getOutsourceVendors: api.vendors, sendOutsourceOrderItem: api.send }))
 vi.mock('vue-router', () => ({ useRouter: () => ({ push: api.push }) }))
 vi.mock('@/api/tasks', () => ({
   getTaskOrderItemOptions: api.options, getTaskAssigneeOptions: api.assignees,
+  previewTaskBulkAction: api.bulkPreview, performTaskBulkAction: api.bulkPerform,
   linkHistoricalDesignTaskItems: vi.fn(), linkHistoricalProductionTaskItems: vi.fn(), linkHistoricalInstallationTaskItems: vi.fn(),
   reassignDesignTaskItems: api.reassign, reassignProductionTaskItems: api.reassign, reassignInstallationTaskItems: api.reassign,
   getTaskActivity: api.activity,
@@ -218,6 +219,29 @@ describe('任务详情完成与刷新交互回归', () => {
     props.refreshKey++
     await settle()
     expect(api.options).toHaveBeenCalledTimes(2)
+    view.unmount()
+  })
+  it.each(['design', 'production', 'installation'])('%s 详情有状态权限时显示批量开始/完成，且只允许勾选已关联未完成明细', async taskType => {
+    api.options.mockResolvedValue([
+      item('active', { task_status: 'pending' }),
+      item('completed', { task_status: 'completed' }),
+      item('unlinked', { is_linked: false, task_status: null }),
+    ])
+    const view = mount({ taskType, taskId: 'task', orderId: 'order', currentStatus: 'pending', workflow: {}, changing: false })
+    await settle()
+    expect(content(view.root)).toContain('批量开始')
+    expect(content(view.root)).toContain('批量完成')
+    const checkboxes = nodes(view.root).filter(node => node.type === 'input' && node.props.type === 'checkbox')
+    expect(checkboxes.map(node => node.props.disabled)).toEqual([false, true, true])
+    view.unmount()
+  })
+  it('没有任务状态变更权限时不显示批量状态按钮并提示权限条件', async () => {
+    api.permission.mockImplementation(permission => permission !== 'design_task:change_status')
+    const view = mount({ taskType: 'design', taskId: 'task', orderId: 'order', currentStatus: 'designing', workflow: {}, changing: false })
+    await settle()
+    expect(content(view.root)).not.toContain('批量开始')
+    expect(content(view.root)).not.toContain('批量完成')
+    expect(content(view.root)).toContain('批量变更状态需要任务状态变更权限')
     view.unmount()
   })
   it.each(['design', 'production', 'installation'])('%s 明细直接展示进度条，已完成分项也可见，未知进度不冒充零', async taskType => {
