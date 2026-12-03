@@ -244,6 +244,41 @@
       ]
     },
     {
+      "target_key": "task-item-bulk-status",
+      "business_types": [
+        "design_task",
+        "installation_task",
+        "order",
+        "production_task"
+      ],
+      "routes": [
+        {
+          "name": "DesignTaskDetail",
+          "path": "/design-tasks/:id",
+          "marker_files": [
+            "frontend/src/views/tasks/DesignTaskDetail.vue",
+            "frontend/src/components/tasks/TaskOrderItemLinkCard.vue"
+          ]
+        },
+        {
+          "name": "ProductionTaskDetail",
+          "path": "/production-tasks/:id",
+          "marker_files": [
+            "frontend/src/views/tasks/ProductionTaskDetail.vue",
+            "frontend/src/components/tasks/TaskOrderItemLinkCard.vue"
+          ]
+        },
+        {
+          "name": "InstallationTaskDetail",
+          "path": "/installation-tasks/:id",
+          "marker_files": [
+            "frontend/src/views/tasks/InstallationTaskDetail.vue",
+            "frontend/src/components/tasks/TaskOrderItemLinkCard.vue"
+          ]
+        }
+      ]
+    },
+    {
       "target_key": "task-item-assignee",
       "business_types": [
         "design_task",
@@ -789,6 +824,26 @@
       "requires_confirmation": true,
       "required_permissions": {
         "ReceivablesView": "payment:create"
+      }
+    },
+    "task-item-bulk-status": {
+      "purpose": "批量开始或完成设计、制作或安装任务中已关联的订单明细",
+      "prerequisites": [
+        "已勾选本任务已关联且尚未完成的订单明细",
+        "所选明细不超过单次 100 条上限",
+        "已确认所选明细和目标动作"
+      ],
+      "completion_signal": "所选订单明细的状态更新，任务卡片显示最新结果",
+      "blocking_conditions": [
+        "未选中订单明细、超过单次数量上限或包含已完成、未关联明细",
+        "状态预检失败、用户取消确认或缺少对应任务状态权限"
+      ],
+      "effect": "write",
+      "requires_confirmation": true,
+      "required_permissions": {
+        "DesignTaskDetail": "design_task:change_status",
+        "ProductionTaskDetail": "production_task:change_status",
+        "InstallationTaskDetail": "installation_task:change_status"
       }
     },
     "task-item-assignee": {
