@@ -95,6 +95,7 @@ class BankReceiptLink(BaseModel):
 class BankReceiptUnlink(BaseModel):
     payment_id: UUID
     reason: str = Field(min_length=1, max_length=500)
+    expected_revision: str = Field(min_length=64, max_length=64)
 
 
 class ContractOrderAllocationTarget(BaseModel):

@@ -290,19 +290,40 @@
       <template v-if="preview">
         <el-alert :type="preview.auto_recycle || preview.requires_high_risk_ack ? 'warning' : 'info'" :closable="false" style="margin-bottom: 14px">
           <template #title>{{ preview.auto_recycle ? '确认删除全部明细并移入回收站' : mutationDecisionLabel(preview.decision) }}</template>
-          本次保存将一次性应用 {{ preview.diff.added }} 条新增、{{ preview.diff.updated }} 条修改、{{ preview.diff.deleted }} 条作废，以及 {{ preview.diff.header_changed }} 个订单头字段变更。已发生事实只保留并核对差额。
+          本次保存将一次性应用 {{ preview.diff.added }} 条新增、{{ preview.diff.updated }} 条修改、{{ preview.diff.deleted }} 条作废，以及 {{ preview.diff.header_changed }} 个订单头字段变更。
           <span v-if="preview.auto_recycle">删除后订单将没有有效明细，系统会将订单移入回收站；设计、制作、安装任务的当前明细关联会一并移除，任务进度按剩余明细重新计算。</span>
         </el-alert>
 
         <el-descriptions :column="3" border size="small" style="margin-bottom: 14px">
           <el-descriptions-item label="订单总额">¥{{ preview.before.total_amount.toFixed(2) }} → ¥{{ preview.after.total_amount.toFixed(2) }}</el-descriptions-item>
-          <el-descriptions-item label="已收金额">¥{{ preview.after.paid_amount.toFixed(2) }}</el-descriptions-item>
+          <el-descriptions-item label="订单已收">¥{{ preview.before.paid_amount.toFixed(2) }} → ¥{{ preview.after.paid_amount.toFixed(2) }}</el-descriptions-item>
           <el-descriptions-item label="未收金额">¥{{ preview.after.unpaid_amount.toFixed(2) }}</el-descriptions-item>
           <el-descriptions-item v-if="preview.after.overpaid_amount" label="超收/待退">¥{{ preview.after.overpaid_amount.toFixed(2) }}</el-descriptions-item>
           <el-descriptions-item label="成本">¥{{ preview.after.cost_amount.toFixed(2) }}</el-descriptions-item>
           <el-descriptions-item label="毛利">¥{{ preview.after.gross_profit.toFixed(2) }}</el-descriptions-item>
           <el-descriptions-item label="金额差额"><span :class="preview.delta >= 0 ? 'amount-up' : 'amount-down'">¥{{ preview.delta.toFixed(2) }}</span></el-descriptions-item>
         </el-descriptions>
+
+        <template v-if="preview.bank_receipt_impacts?.length">
+          <div class="impact-section-title">台账收款处理</div>
+          <el-table :data="preview.bank_receipt_impacts" border size="small" max-height="220">
+            <el-table-column prop="payment_no" label="收款编号" min-width="150" />
+            <el-table-column prop="contract_no" label="关联合同" min-width="135" />
+            <el-table-column label="到账金额" width="115" align="right">
+              <template #default="{ row }">{{ row.payment_amount == null ? '—' : formatMoney(Number(row.payment_amount)) }}</template>
+            </el-table-column>
+            <el-table-column label="本单已分配" width="115" align="right">
+              <template #default="{ row }">{{ row.order_amount == null ? '—' : formatMoney(Number(row.order_amount)) }}</template>
+            </el-table-column>
+            <el-table-column label="保存后处理" min-width="230">
+              <template #default="{ row }">
+                <span v-if="row.action === 'unlink'">取消关联，流水恢复待关联</span>
+                <span v-else-if="row.action === 'return_to_contract'">撤回本单金额，转入合同待分配</span>
+                <span v-else>收款待财务核对。{{ row.reason }}</span>
+              </template>
+            </el-table-column>
+          </el-table>
+        </template>
 
         <div v-if="preview.header_diff.length" class="impact-section-title">订单头字段变更</div>
         <el-table v-if="preview.header_diff.length" :data="preview.header_diff" border size="small" style="margin-bottom: 12px">
@@ -367,6 +388,7 @@ import { createOrder, getOrder, getOrderItemEditability, previewOrderEdit, saveO
 import { apiClient, get } from '@/api/index'
 import { useAuthStore } from '@/stores/auth'
 import { newRequestId } from '@/utils/requestId'
+import { formatMoney } from '@/utils/format'
 import { uploadAttachment } from '@/api/tasks'
 import ProductPickerDialog from '@/components/ProductPickerDialog.vue'
 import { applyProductMaterialProcess, formatProductMaterialProcess } from '@/utils/productMaterialProcess'
@@ -1023,7 +1045,11 @@ async function applyOrderEdit(impact: OrderEditImpactResponse, payload: ReturnTy
     await router.push('/orders/recycle')
     return
   }
-  ElMessage.success(result.change_batch?.status === 'PENDING_ADJUSTMENT' ? '订单已保存，部分关联事实已进入待复核' : '订单保存成功')
+  if (impact.bank_receipt_impacts?.some(row => row.action === 'review')) {
+    ElMessage.warning('订单已保存，收款待财务核对')
+  } else {
+    ElMessage.success(result.change_batch?.status === 'PENDING_ADJUSTMENT' ? '订单已保存，部分关联事实已进入待复核' : '订单保存成功')
+  }
 }
 
 async function confirmImpactAndApply() {

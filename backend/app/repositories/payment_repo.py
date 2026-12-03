@@ -68,6 +68,19 @@ def active_unambiguous_contract_links():
     )
 
 
+def effective_order_payment_match(order_id):
+    """Match a current signed order allocation, with a fallback for legacy receipts."""
+    has_allocations = exists(select(PaymentAllocation.id).where(
+        PaymentAllocation.payment_id == Payment.id,
+    ).correlate(Payment))
+    net = (
+        select(func.coalesce(func.sum(PaymentAllocation.allocated_amount), 0))
+        .where(PaymentAllocation.payment_id == Payment.id, PaymentAllocation.document_id == order_id)
+        .correlate(Payment).scalar_subquery()
+    )
+    return or_(net != 0, (Payment.document_id == order_id) & ~has_allocations)
+
+
 class PaymentRepository:
     def __init__(self, db: AsyncSession):
         self.db = db

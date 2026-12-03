@@ -940,6 +940,7 @@ async def test_task_completion_is_blocked_until_order_change_review_is_acknowled
 
 @pytest.fixture(autouse=True)
 def isolate_execution_projection_in_unit_tests(monkeypatch):
+    monkeypatch.setattr("app.services.bank_receipt_service.BankReceiptService._related_receipts", AsyncMock(return_value=[]))
     monkeypatch.setattr("app.services.payment_service.StatementService.capture_confirmed_for_customer", AsyncMock())
     monkeypatch.setattr("app.services.payment_service.StatementService.refresh_drafts_for_customer", AsyncMock(return_value=[]))
     # These tests cover mutation signing/lifecycle with repository doubles.

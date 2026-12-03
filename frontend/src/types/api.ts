@@ -318,6 +318,15 @@ export interface OrderEditItemDiff {
   after?: Record<string, unknown> | null
 }
 
+export interface OrderBankReceiptImpact {
+  action: 'unlink' | 'return_to_contract' | 'review'
+  reason: string | null
+  payment_no?: string
+  contract_no?: string | null
+  order_amount?: string
+  payment_amount?: string
+}
+
 export interface OrderEditImpactResponse {
   order_id: string
   order_no: string
@@ -341,6 +350,7 @@ export interface OrderEditImpactResponse {
   }
   header_diff: Array<{ field: string; before: unknown; after: unknown }>
   item_diffs: OrderEditItemDiff[]
+  bank_receipt_impacts?: OrderBankReceiptImpact[]
   decision: 'DIRECT_APPLY' | 'CONFIRM_AND_REFRESH' | 'APPROVAL_AND_ADJUSTMENT' | 'BLOCK' | string
   associated_edit_enabled?: boolean
   requires_confirmation: boolean

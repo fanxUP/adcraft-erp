@@ -134,7 +134,10 @@ class OrderManagementService:
         return result
 
     async def persist_actions(self, doc, batch_id, refresh, *, before=None, after=None):
-        entries = [("review", row) for row in refresh.get("pending_review", [])]
+        entries = [
+            ("bank_receipt_review" if row.get("action") == "bank_receipt_review" else "review", row)
+            for row in refresh.get("pending_review", [])
+        ]
         entries += [("adjustment", row) for row in refresh.get("adjustments", [])]
         source_changed = before is not None and (after is None or money(before.get("total_amount")) != money(after.get("total_amount")) or before.get("items") != after.get("items"))
         refreshed_keys = {(entry.get("module"), entry.get("record_id")) for entry in refresh.get("auto_refreshed", [])}
@@ -157,7 +160,8 @@ class OrderManagementService:
             keys.add(key)
             self.db.add(OrderChangeAction(document_id=doc.id, batch_id=str(batch_id), module=key[0], record_key=key[1],
                 record_no=row.get("record_no"), action_type=kind, detail=row.get("detail") or row.get("note") or "订单变更待处理",
-                assigned_to=doc.sales_user_id, context=self.documents._json_safe({"before": before, "after": after, "association": row})))
+                assigned_to=None if kind == "bank_receipt_review" else doc.sales_user_id,
+                context=self.documents._json_safe({"before": before, "after": after, "association": row})))
         refresh["status"] = "PENDING_ADJUSTMENT" if entries else "VERIFIED"
         refresh["counts"] = {key: len(refresh.get(key, [])) for key in ("auto_refreshed", "preserved_facts", "pending_review", "adjustments", "blocked")}
         await self.db.flush()
@@ -348,6 +352,13 @@ class OrderManagementService:
         if task_type:
             modules[row.module] = (f"{task_type}_task:read", f"{task_type}_task:update")
         read, write = modules.get(row.module, ("order:read", "order:update"))
+        if row.action_type == "bank_receipt_review":
+            readable = policy.allows("payment:read") and policy.allows("company_account:ledger_read")
+            writable = readable and row.status == "pending" and (
+                policy.allows("payment:void")
+                or (policy.allows("payment:allocate") and policy.allows("report:view_financial"))
+            )
+            return readable, writable, "" if writable else "请由有对应权限的财务人员登记核对结果"
         readable = policy.allows(read)
         if readable and task_type:
             model = task_sources[task_type]
@@ -497,7 +508,16 @@ class OrderManagementService:
             .order_by(Payment.created_at.desc()).limit(200))).scalars().all()
         present = {row.id for row in rows}
         rows += [row for row in credits if row.id not in present and any(a.document_id is None for a in row.allocations)]
-        payments = [PaymentService(self.db)._to_dict(row) for row in rows]
+        service = PaymentService(self.db)
+        payments = []
+        for row in rows:
+            allocated = ZERO
+            if not row.is_voided:
+                if row.allocations:
+                    allocated = sum((money(line.allocated_amount) for line in row.allocations if line.document_id == doc.id), ZERO)
+                elif row.document_id == doc.id:
+                    allocated = money(row.amount)
+            payments.append({**service._to_dict(row), "order_allocated_amount": float(allocated)})
         result = {"order_id": str(doc.id), **settlement_values(doc.total_amount, await repo.get_document_paid_sum(doc.id), doc.cost_amount), "payments": payments}
         result["use_contract_receipts"] = bool(await repo.get_contract_ids_for_document(doc.id))
         if not self.documents.can_view_finance_cost:

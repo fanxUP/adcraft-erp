@@ -253,6 +253,9 @@
                   {{ row.contract_no }}
                 </router-link>
                 <span v-else>{{ row.contract_no || '—' }}</span>
+                <div v-if="Number(row.contract_pending_amount) > 0" class="form-hint">
+                  待分配 {{ formatMoney(Number(row.contract_pending_amount)) }}
+                </div>
               </template>
             </el-table-column>
             <el-table-column label="状态" width="100">
@@ -265,7 +268,7 @@
             <el-table-column label="操作" width="120" fixed="right">
               <template #default="{ row }">
                 <el-button v-if="row.status === 'unlinked' && canAssociate" text type="primary" size="small" @click="openAssociation(row)">关联</el-button>
-                <el-button v-if="row.status === 'linked' && canUnlink" text type="danger" size="small" :disabled="saving" @click="handleUnlink(row)">解除关联</el-button>
+                <el-button v-if="row.status === 'linked' && canUnlink" text type="danger" size="small" :disabled="saving" @click="handleUnlink(row)">取消关联</el-button>
               </template>
             </el-table-column>
           </el-table>
@@ -532,7 +535,6 @@ import {
   voidPayment,
   getCustomerDebt,
   linkBankReceipt,
-  unlinkBankReceipt,
   type BankReceipt,
   type BankReceiptStatus,
   type ContractAllocationPlan,
@@ -545,6 +547,7 @@ import { useAuthStore } from '@/stores/auth'
 import { getErrorMessage } from '@/utils/error'
 import { formatDate } from '@/utils/datetime'
 import { formatMoney } from '@/utils/format'
+import { confirmBankReceiptUnlink } from '@/utils/bankReceiptUnlink'
 import { AppPage, DataTableShell, PageHeader, PageToolbar, StatePanel, StatusTag } from '@/components/ui'
 
 type ContractOption = CustomerDebtContract & { customer_name: string }
@@ -1020,17 +1023,11 @@ async function confirmAssociation() {
 
 async function handleUnlink(row: BankReceipt) {
   if (!row.payment_id || saving.value) return
+  saving.value = true
   try {
-    const { value } = await ElMessageBox.prompt('解除后，本笔金额将恢复为合同待收。请输入原因。', '解除关联', {
-      confirmButtonText: '解除关联', cancelButtonText: '取消',
-      inputValidator: value => (!!value?.trim() && value.trim().length <= 500) || '请输入不超过 500 字的原因',
-    })
-    saving.value = true
-    await unlinkBankReceipt(row.id, { payment_id: row.payment_id, reason: value.trim() })
-    ElMessage.success('已解除关联')
-    await Promise.all([fetchDebts(), fetchPayments()])
-  } catch {
-    // Cancellation and response failures are handled by the dialog or API client.
+    if (await confirmBankReceiptUnlink(row.id, row.payment_id)) {
+      await Promise.all([fetchDebts(), fetchPayments()])
+    }
   } finally {
     saving.value = false
   }

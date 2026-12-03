@@ -25,7 +25,8 @@
         <el-table-column prop="payment_no" label="流水编号" min-width="180" />
         <el-table-column label="类型" width="100"><template #default="{ row }">{{ row.record_type === 'refund' ? '退款' : '收款' }}</template></el-table-column>
         <el-table-column label="状态" width="90"><template #default="{ row }"><el-tag :type="row.is_voided ? 'info' : 'success'">{{ row.is_voided ? '已作废' : '有效' }}</el-tag></template></el-table-column>
-        <el-table-column label="金额" width="140"><template #default="{ row }">¥{{ Number(row.amount).toFixed(2) }}</template></el-table-column>
+        <el-table-column label="凭据金额" width="132"><template #default="{ row }">¥{{ Number(row.amount).toFixed(2) }}</template></el-table-column>
+        <el-table-column label="本单已分配" width="132"><template #default="{ row }">¥{{ Number(row.order_allocated_amount).toFixed(2) }}</template></el-table-column>
         <el-table-column label="实际收付款日期" min-width="150"><template #default="{ row }">{{ row.paid_at?.slice(0, 10) || '未登记' }}</template></el-table-column>
         <el-table-column prop="remark" label="摘要" min-width="220" />
       </el-table>

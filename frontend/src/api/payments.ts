@@ -23,6 +23,7 @@ export interface BankReceipt {
   payment_no: string | null
   contract_id: string | null
   contract_no: string | null
+  contract_pending_amount?: number | string
   customer_name: string | null
   status: BankReceiptStatus
 }
@@ -32,7 +33,19 @@ export function getBankReceipts(params: ReceiptFilter & {
 export function linkBankReceipt(entryId: string, data: {
   contract_id: string; order_id?: string; expected_amount: string | number; expected_date: string
 }) { return post<PaymentResponse>(`/payments/bank-receipts/${entryId}/link`, data) }
-export function unlinkBankReceipt(entryId: string, data: { payment_id: string; reason: string }) {
+export interface BankReceiptUnlinkPreview {
+  payment_id: string
+  payment_no: string
+  entry_date: string
+  amount: string
+  allocations: Array<{ contract_no: string | null; order_no: string | null; amount: string }>
+  blocked_reason: string | null
+  revision: string
+}
+export function previewBankReceiptUnlink(entryId: string) {
+  return get<BankReceiptUnlinkPreview>(`/payments/bank-receipts/${entryId}/unlink-preview`)
+}
+export function unlinkBankReceipt(entryId: string, data: { payment_id: string; reason: string; expected_revision: string }) {
   return post<PaymentResponse>(`/payments/bank-receipts/${entryId}/unlink`, data)
 }
 

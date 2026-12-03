@@ -53,7 +53,7 @@ from app.schemas.common import success, success_paginated
 from app.services.company_account_service import require_account_selection
 from app.services.payment_service import PaymentService, StatementService, ExpenseService
 from app.services.contract_allocation_service import ContractAllocationService, AllocationRevisionConflict
-from app.services.bank_receipt_service import BankReceiptService
+from app.services.bank_receipt_service import BankReceiptRevisionConflict, BankReceiptService
 from app.services.project_cost_service import ProjectCostService
 from app.services.finance_category_service import FinanceCategoryService
 from app.services.business_document_service import OrderDataMutationLocked
@@ -193,6 +193,20 @@ async def link_bank_receipt(
     return success(payment)
 
 
+@pay_router.get("/bank-receipts/{entry_id}/unlink-preview")
+async def preview_unlink_bank_receipt(
+    entry_id: UUID,
+    db: AsyncSession = Depends(get_db),
+    current_user: User = Depends(require_all_permissions(
+        PERM_PAYMENT_READ, PERM_COMPANY_ACCOUNT_LEDGER_READ, PERM_PAYMENT_VOID,
+    )),
+):
+    try:
+        return success(await BankReceiptService(db).preview_unlink(entry_id))
+    except ValueError as exc:
+        raise HTTPException(422, str(exc)) from exc
+
+
 @pay_router.post("/bank-receipts/{entry_id}/unlink")
 async def unlink_bank_receipt(
     entry_id: UUID,
@@ -204,7 +218,11 @@ async def unlink_bank_receipt(
     )),
 ):
     try:
-        payment = await BankReceiptService(db).unlink(entry_id, data.payment_id, data.reason)
+        payment = await BankReceiptService(db).unlink(
+            entry_id, data.payment_id, data.reason, expected_revision=data.expected_revision,
+        )
+    except BankReceiptRevisionConflict as exc:
+        raise HTTPException(409, str(exc)) from exc
     except ValueError as exc:
         raise HTTPException(422, str(exc)) from exc
     await log_operation(

@@ -1,4 +1,5 @@
 """Real SQL checks, using an explicitly disposable database and random schema."""
+import asyncio
 import importlib
 import os
 import pkgutil
@@ -55,6 +56,228 @@ async def create_order(service, customer, **header):
     return await service.create({"request_id": uuid4(), "order_date": date(2026, 10, 26),
         "header": {"customer_id": str(customer.id), "project_name": "直接创建测试", **header},
         "items": [{"item_name": "灯箱", "quantity": 10, "unit_price": 100}], "groups": []})
+
+
+async def bank_receipt_fixture(fixture_db, *, shared=False):
+    from app.models.bank_ledger import BankLedgerEntry, MAIN_BUSINESS_INCOME
+    from app.models.company_account import CompanyAccount
+    from app.models.contract import Contract
+    from app.models.framework_contract import FrameworkContractProject, FrameworkContractProjectDocument
+    from app.services.bank_receipt_service import BankReceiptService
+
+    db, management, customer = fixture_db
+    orders = [await create_order(management, customer) for _ in range(2 if shared else 1)]
+    for order in orders:
+        order_id = UUID(order["id"])
+        await management.documents.change_status(order_id, "confirmed", "确认测试订单", management.viewer.id)
+        order.update(await management.documents.get_by_id(order_id))
+    account = CompanyAccount(name="测试银行账户", account_type="bank", account_number="1234")
+    contract = Contract(
+        contract_no="TEST-BANK-CT", customer_id=customer.id, customer_name=customer.name,
+        contract_type="框架合同", project_name="测试合同", status="active", total_amount=2000,
+    )
+    db.add_all([account, contract])
+    await db.flush()
+    projects = []
+    for order in orders:
+        project = FrameworkContractProject(
+            contract_id=contract.id, customer_id=customer.id, customer_name=customer.name,
+            project_name=order["project_name"], project_amount=1000,
+        )
+        db.add(project)
+        await db.flush()
+        projects.append(project)
+        db.add(FrameworkContractProjectDocument(project_id=project.id, document_id=UUID(order["id"])))
+    entry = BankLedgerEntry(
+        account_id=account.id, entry_type="manual", direction="income", category=MAIN_BUSINESS_INCOME,
+        entry_date=date(2026, 10, 31), amount=Decimal("1500.00" if shared else "900.00"),
+    )
+    db.add(entry)
+    await db.flush()
+    receipts = BankReceiptService(db)
+    payment = await receipts.link(
+        entry.id, contract.id, None if shared else UUID(orders[0]["id"]),
+        expected_amount=entry.amount, expected_date=entry.entry_date, created_by=management.viewer.id,
+    )
+    return account, contract, projects, orders, entry, receipts, payment
+
+
+@pytest.mark.parametrize("shared", [False, True])
+async def test_order_price_edit_distributes_bank_receipt_impact_atomically(fixture_db, shared, monkeypatch):
+    from app.repositories.payment_repo import PaymentRepository
+    from app.services.bank_ledger_service import BankLedgerService
+    from app.services.bank_receipt_service import BankReceiptService
+    from app.services.business_document_service import BusinessDocumentService
+    from app.services.contract_allocation_service import ContractAllocationService
+    from app.services.finance_center_service import FinanceCenterService
+    from app.services.framework_contract_service import FrameworkContractService
+
+    db, management, _ = fixture_db
+    account, contract, projects, orders, entry, receipts, payment = await bank_receipt_fixture(fixture_db, shared=shared)
+    order_id = UUID(orders[0]["id"])
+    actor = management.viewer.id
+    target_amount = await PaymentRepository(db).get_document_paid_sum(order_id)
+    assert target_amount > 0
+    project_service = FrameworkContractService(db)
+    projects_before, _ = await project_service.list_projects(contract.id, 1, 20)
+    assert {row["id"]: row["paid_amount"] for row in projects_before}[str(projects[0].id)] == float(target_amount)
+    assert (await project_service.get_project(projects[0].id))["paid_amount"] == float(target_amount)
+    ledger = BankLedgerService(db, management.viewer)
+    before_ledger = await ledger.get_ledger(account.id)
+    finance = FinanceCenterService(db)
+    before_receipts = await finance.receipt_summary(entry.entry_date, entry.entry_date, include_bank_ledger=True)
+    target = await management.documents.get_by_id(order_id)
+    item = {"id": target["items"][0]["id"], "item_name": "灯箱", "quantity": 8, "unit_price": 100}
+    payload = {"header": {}, "items": [item], "groups": [], "reason": "客户确认更改金额", "operated_by": actor}
+    rename = await management.documents.preview_order_edit(
+        order_id, expected_updated_at=target["updated_at"],
+        **{**payload, "items": [{**item, "quantity": 10}], "header": {"project_name": "项目更名"}},
+    )
+    assert rename["delta"] == 0 and rename["bank_receipt_impacts"] == []
+    preview = await management.documents.preview_order_edit(order_id, expected_updated_at=target["updated_at"], **payload)
+    assert preview["after"]["total_amount"] == 800
+    assert preview["after"]["paid_amount"] == 0
+    assert preview["bank_receipt_impacts"][0]["action"] == ("return_to_contract" if shared else "unlink")
+    assert Decimal(preview["bank_receipt_impacts"][0]["order_amount"]) == target_amount
+    assert await PaymentRepository(db).get_document_paid_sum(order_id) == target_amount
+
+    confirm = {
+        "expected_updated_at": target["updated_at"], "preview_id": preview["preview_id"],
+        "plan_hash": preview["plan_hash"], "preview_expires_at": preview["preview_expires_at"],
+        "confirm_high_risk": True,
+    }
+    await db.commit()
+    both_read_scope = asyncio.Event()
+    lock_scope = BankReceiptService.lock_order_edit_scope
+    readers = 0
+
+    async def read_before_either_locks(service, scope):
+        nonlocal readers
+        readers += 1
+        if readers == 2:
+            both_read_scope.set()
+        await both_read_scope.wait()
+        await lock_scope(service, scope)
+
+    async def submit_edit():
+        async with AsyncSession(db.bind, expire_on_commit=False) as writer, writer.begin():
+            documents = BusinessDocumentService(writer, doc_type="order", viewer=management.viewer)
+            return await documents.apply_order_edit(order_id, **payload, **confirm)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(BankReceiptService, "lock_order_edit_scope", read_before_either_locks)
+        results = await asyncio.wait_for(asyncio.gather(submit_edit(), submit_edit()), timeout=15)
+    result, replay = sorted(results, key=lambda row: row["change_batch"]["idempotent_replay"])
+    assert result["change_batch"]["idempotent_replay"] is False
+    assert replay["change_batch"]["idempotent_replay"] is True
+    assert result["total_amount"] == result["unpaid_amount"] == 800
+    assert result["paid_amount"] == 0
+    funds = await management.funds(order_id)
+    assert next(row for row in funds["payments"] if row["id"] == payment["id"])["order_allocated_amount"] == 0
+
+    bank_rows, _ = await receipts.list_entries(1, 20, entry_id=entry.id)
+    assert bank_rows[0]["status"] == ("linked" if shared else "unlinked")
+    assert bank_rows[0]["contract_pending_amount"] == (target_amount if shared else 0)
+    assert (await receipts.list_entries(1, 20, order_id=order_id))[1] == 0
+    after_ledger = await ledger.get_ledger(account.id)
+    assert after_ledger["summary"] == before_ledger["summary"]
+    assert await finance.receipt_summary(entry.entry_date, entry.entry_date, include_bank_ledger=True) == before_receipts
+    search_row = next(row for row in (await ledger.search_ledgers())["items"] if row["id"] == str(entry.id))
+    assert search_row["receipt_linked"] is shared
+    assert search_row["income_amount"] == float(entry.amount)
+
+    repo = PaymentRepository(db)
+    assert await repo.get_contract_paid_sum(contract.id) == (entry.amount if shared else 0)
+    assert (await project_service.get_project(projects[0].id))["paid_amount"] == 0
+    original = await repo.get_by_id(UUID(payment["id"]))
+    assert original.is_voided is not shared
+    if shared:
+        assert await repo.get_document_paid_sum(UUID(orders[1]["id"])) == entry.amount - target_amount
+        assert len(original.allocations) == 4
+        plan = await ContractAllocationService(db).get_plan(contract.id)
+        credit = next(row for row in plan["payments"][0]["allocations"] if row["order_id"] is None)
+        assert Decimal(credit["amount"]) == target_amount
+        assert (await receipts.preview_unlink(entry.id))["blocked_reason"]
+
+
+async def test_manual_bank_unlink_checks_preview_revision_and_allows_relink(fixture_db):
+    from app.repositories.payment_repo import PaymentRepository
+    from app.services.bank_receipt_service import BankReceiptRevisionConflict, BankReceiptService
+
+    db, management, _ = fixture_db
+    _, contract, _, orders, entry, receipts, payment = await bank_receipt_fixture(fixture_db, shared=True)
+    preview = await receipts.preview_unlink(entry.id)
+    assert {row["order_no"] for row in preview["allocations"]} == {row["doc_no"] for row in orders}
+    with pytest.raises(BankReceiptRevisionConflict, match="分配已变更"):
+        await receipts.unlink(entry.id, UUID(payment["id"]), "测试取消关联", expected_revision="0" * 64)
+    assert (await receipts.list_entries(1, 20))[0][0]["status"] == "linked"
+    await db.commit()
+
+    async def submit_unlink():
+        try:
+            async with AsyncSession(db.bind, expire_on_commit=False) as writer, writer.begin():
+                result = await BankReceiptService(writer).unlink(
+                    entry.id, UUID(payment["id"]), "测试取消关联", expected_revision=preview["revision"],
+                )
+                return result["is_voided"]
+        except BankReceiptRevisionConflict:
+            return False
+
+    assert sorted(await asyncio.wait_for(asyncio.gather(submit_unlink(), submit_unlink()), timeout=15)) == [False, True]
+    assert (await receipts.list_entries(1, 20))[0][0]["status"] == "unlinked"
+    with pytest.raises(BankReceiptRevisionConflict, match="关联已变更"):
+        await receipts.unlink(entry.id, UUID(payment["id"]), "重复取消", expected_revision=preview["revision"])
+    repo = PaymentRepository(db)
+    for order in orders:
+        assert await repo.get_document_paid_sum(UUID(order["id"])) == 0
+    relinked = await receipts.link(
+        entry.id, contract.id, None, expected_amount=entry.amount,
+        expected_date=entry.entry_date, created_by=management.viewer.id,
+    )
+    assert relinked["id"] != payment["id"]
+    assert await repo.get_contract_paid_sum(contract.id) == entry.amount
+
+
+@pytest.mark.parametrize("blocked_by", ["refund", "permissions"])
+async def test_order_price_edit_preserves_protected_receipt_and_creates_finance_review(fixture_db, blocked_by):
+    from app.core.permissions import PERM_ORDER_READ, PERM_ORDER_UPDATE, PERM_ORDER_VIEW_PRICE, PERM_ORDER_ITEM_VIEW_PRICE
+    from app.services.business_document_service import BusinessDocumentService
+
+    db, management, customer = fixture_db
+    _, _, _, orders, entry, receipts, payment = await bank_receipt_fixture(fixture_db)
+    order_id = UUID(orders[0]["id"])
+    documents = management.documents
+    if blocked_by == "refund":
+        db.add(Payment(
+            payment_no="TEST-BANK-REFUND", customer_id=customer.id, document_id=order_id,
+            amount=Decimal("-10.00"), record_type="refund", reference_payment_id=UUID(payment["id"]),
+        ))
+        await db.flush()
+        assert "退款" in (await receipts.preview_unlink(entry.id))["blocked_reason"]
+    else:
+        permissions = (PERM_ORDER_READ, PERM_ORDER_UPDATE, PERM_ORDER_VIEW_PRICE, PERM_ORDER_ITEM_VIEW_PRICE)
+        viewer = SimpleNamespace(
+            id=management.viewer.id, username="test_sales",
+            roles=[SimpleNamespace(permissions=[SimpleNamespace(code=code) for code in permissions])],
+        )
+        documents = BusinessDocumentService(db, doc_type="order", viewer=viewer)
+    target = await management.documents.get_by_id(order_id)
+    item_id = UUID(target["items"][0]["id"])
+    options = {
+        "item_id": item_id, "data": {"unit_price": 110}, "reason": "客户确认单价变化",
+        "operated_by": management.viewer.id, "expected_updated_at": target["updated_at"],
+    }
+    preview = await documents.preview_order_item_mutation(order_id, "update", **options)
+    assert preview["bank_receipt_impacts"][0]["action"] == "review"
+    if blocked_by == "permissions":
+        assert set(preview["bank_receipt_impacts"][0]) == {"action", "reason"}
+    result = await documents.mutate_order_item(
+        order_id, "update", **options, preview_id=preview["preview_id"], plan_hash=preview["plan_hash"],
+        preview_expires_at=preview["preview_expires_at"], confirm_high_risk=True,
+    )
+    assert result["total_amount"] == 1100 and result["paid_amount"] == (890 if blocked_by == "refund" else 900)
+    assert (await receipts.list_entries(1, 20))[0][0]["status"] == "linked"
+    assert any(row["action_type"] == "bank_receipt_review" for row in await management.list_actions(order_id))
 
 
 @pytest.mark.parametrize("contract_type", ["制作合同", "框架合同"])

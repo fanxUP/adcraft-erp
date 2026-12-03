@@ -96,8 +96,8 @@ class FrameworkContractService:
         # 批量计算已收/未收金额
         pids = [p.id for p in projects]
         paid_map = await self._batch_project_paid_amounts(pids) if pids else {}
-        for item in result:
-            paid = paid_map.get(item["id"], 0.0)
+        for project, item in zip(projects, result):
+            paid = paid_map.get(project.id, 0.0)
             item["paid_amount"] = paid
             item["unpaid_amount"] = max(0, item["project_amount"] - paid)
 
@@ -170,7 +170,7 @@ class FrameworkContractService:
             return None
         result = self._to_detail(project)
         paid_map = await self._batch_project_paid_amounts([project_id])
-        paid = paid_map.get(result["id"], 0.0)
+        paid = paid_map.get(project.id, 0.0)
         result["paid_amount"] = paid
         result["unpaid_amount"] = max(0, result["project_amount"] - paid)
         return self._redact_financial_fields(result)
@@ -234,7 +234,7 @@ class FrameworkContractService:
         await self._sync_contract_total(project.contract_id)
         result = self._to_detail(project)
         paid_map = await self._batch_project_paid_amounts([project_id])
-        paid = paid_map.get(result["id"], 0.0)
+        paid = paid_map.get(project.id, 0.0)
         result["paid_amount"] = paid
         result["unpaid_amount"] = max(0, result["project_amount"] - paid)
         return self._redact_financial_fields(result)

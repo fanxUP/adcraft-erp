@@ -12,9 +12,14 @@ from sqlalchemy.orm import selectinload
 
 from app.core.config import settings
 from app.core.permissions import (
+    PERM_COMPANY_ACCOUNT_LEDGER_READ,
     PERM_FINANCE_VIEW_COST,
     PERM_ORDER_ITEM_VIEW_PRICE,
     PERM_ORDER_VIEW_PRICE,
+    PERM_PAYMENT_ALLOCATE,
+    PERM_PAYMENT_READ,
+    PERM_PAYMENT_VOID,
+    PERM_REPORT_VIEW_FINANCIAL,
     PERM_SYSTEM_SUPER_ADMIN,
     user_has_permission,
 )
@@ -2117,8 +2122,8 @@ class BusinessDocumentService:
         )
         from app.models.inventory import StockRecord
         from app.models.outsource import OutsourceTask
-        from sqlalchemy import exists
-        from app.models.payment import CustomerStatement, Payment, PaymentAllocation
+        from app.models.payment import CustomerStatement, Payment
+        from app.repositories.payment_repo import effective_order_payment_match
         from app.models.project_cost import ProjectCost
         from app.models.task import DesignTask, InstallationTask, ProductionTask
         from app.models.vehicle import (
@@ -2351,23 +2356,8 @@ class BusinessDocumentService:
         )
         for model, module, label, no_field, status_field in simple_models:
             if model is Payment:
-                payment_has_order_allocation = exists(
-                    select(PaymentAllocation.id).where(
-                        PaymentAllocation.payment_id == Payment.id,
-                        PaymentAllocation.document_id == doc.id,
-                    )
-                )
-                payment_has_no_allocation = ~exists(
-                    select(PaymentAllocation.id).where(
-                        PaymentAllocation.payment_id == Payment.id,
-                    )
-                )
                 query = select(model).where(
-                    Payment.active(),
-                    or_(
-                        payment_has_order_allocation,
-                        (Payment.document_id == doc.id) & payment_has_no_allocation,
-                    ),
+                    Payment.active(), effective_order_payment_match(doc.id),
                 )
             else:
                 query = select(model).where(model.document_id == doc.id)
@@ -2548,8 +2538,8 @@ class BusinessDocumentService:
         from app.models.framework_contract import FrameworkContractProjectDocument
         from app.models.inventory import StockRecord
         from app.models.outsource import OutsourceTask
-        from sqlalchemy import exists
-        from app.models.payment import CustomerStatement, Payment, PaymentAllocation
+        from app.models.payment import CustomerStatement, Payment
+        from app.repositories.payment_repo import effective_order_payment_match
         from app.models.project_cost import ProjectCost
         from app.models.task import DesignTask, InstallationTask, ProductionTask
         from app.models.vehicle import (
@@ -2619,25 +2609,10 @@ class BusinessDocumentService:
             )
         task_counts["total"] = sum(task_counts.values())
 
-        payment_has_order_allocation = exists(
-            select(PaymentAllocation.id).where(
-                PaymentAllocation.payment_id == Payment.id,
-                PaymentAllocation.document_id == doc.id,
-            )
-        )
-        payment_has_no_allocation = ~exists(
-            select(PaymentAllocation.id).where(
-                PaymentAllocation.payment_id == Payment.id,
-            )
-        )
         relations = {
             "payments": await self._count(
                 select(func.count(Payment.id)).where(
-                    Payment.active(),
-                    or_(
-                        payment_has_order_allocation,
-                        (Payment.document_id == doc.id) & payment_has_no_allocation,
-                    ),
+                    Payment.active(), effective_order_payment_match(doc.id),
                 )
             ),
             "acceptance_forms": active_acceptance["forms"],
@@ -3069,7 +3044,20 @@ class BusinessDocumentService:
         }
         return after_snapshot
 
-    async def _get_locked_order(self, doc_id: UUID):
+    async def _get_locked_order(self, doc_id: UUID, *, edit_amount: bool = False, preview_id: str | None = None):
+        from app.models.contract import Contract
+        from app.repositories.payment_repo import PaymentRepository
+        from app.services.bank_receipt_service import BankReceiptService
+
+        if edit_amount:
+            bank_receipts = BankReceiptService(self.db)
+            scope = await bank_receipts.order_edit_scope(doc_id)
+            await bank_receipts.lock_order_edit_scope(scope)
+        else:
+            contract_ids = await PaymentRepository(self.db).get_contract_ids_for_document(doc_id)
+            if contract_ids:
+                await self.db.execute(select(Contract.id).where(Contract.id.in_(contract_ids))
+                                      .order_by(Contract.id).with_for_update())
         result = await self.db.execute(
             select(BusinessDocument.id)
             .where(
@@ -3081,6 +3069,12 @@ class BusinessDocumentService:
         )
         if result.scalar_one_or_none() is None:
             return None
+        if edit_amount and scope != await bank_receipts.order_edit_scope(doc_id):
+            # A concurrent retry of the same signed batch can load the old scope
+            # before the first request commits. The applied batch is authoritative.
+            if not await self._find_applied_mutation(doc_id, preview_id):
+                raise OrderItemMutationConflict("订单的收款关联或合同归属已变更，请重新预检")
+            return await self.repo.get_by_id(doc_id)
         await self._lock_order_dependencies(doc_id)
         return await self.repo.get_by_id(doc_id)
 
@@ -3090,7 +3084,6 @@ class BusinessDocumentService:
         from app.models.business_document import BusinessDocumentItem
         from app.models.inventory import StockRecord
         from app.models.payment import Payment, PaymentAllocation
-        from app.models.contract import Contract, ContractDocument
         from app.models.framework_contract import FrameworkContractProject, FrameworkContractProjectDocument
         specs = [(BusinessDocumentItem, BusinessDocumentItem.document_id),
                  (DesignTask, DesignTask.document_id), (ProductionTask, ProductionTask.document_id),
@@ -3102,9 +3095,6 @@ class BusinessDocumentService:
         await self.db.execute(select(Payment.id).where(or_(Payment.document_id == doc_id,
             Payment.id.in_(select(PaymentAllocation.payment_id).where(PaymentAllocation.document_id == doc_id))))
             .order_by(Payment.id).with_for_update())
-        await self.db.execute(select(Contract.id).where(Contract.id.in_(
-            select(ContractDocument.contract_id).where(ContractDocument.document_id == doc_id)))
-            .order_by(Contract.id).with_for_update())
         await self.db.execute(select(FrameworkContractProject.id).where(FrameworkContractProject.id.in_(
             select(FrameworkContractProjectDocument.project_id).where(FrameworkContractProjectDocument.document_id == doc_id)))
             .order_by(FrameworkContractProject.id).with_for_update())
@@ -3614,6 +3604,81 @@ class BusinessDocumentService:
             "change_batch": batch,
         })
 
+    @property
+    def can_view_bank_receipt_impacts(self) -> bool:
+        return self.viewer is None or (
+            self.can_view_order_price
+            and user_has_permission(self.viewer, PERM_PAYMENT_READ)
+            and user_has_permission(self.viewer, PERM_COMPANY_ACCOUNT_LEDGER_READ)
+        )
+
+    async def _bank_receipt_edit_plan(self, doc, before_total, after_total, *, auto_recycle):
+        if before_total == after_total or auto_recycle:
+            return []
+        from app.services.bank_receipt_service import BankReceiptService
+
+        can_read = self.can_view_bank_receipt_impacts
+        # A caller without a viewer has no authority to alter receipts.
+        return await BankReceiptService(self.db).plan_order_amount_change(
+            doc.id,
+            can_unlink=can_read and self.viewer is not None and user_has_permission(self.viewer, PERM_PAYMENT_VOID),
+            can_allocate=can_read and self.viewer is not None
+            and user_has_permission(self.viewer, PERM_PAYMENT_ALLOCATE)
+            and user_has_permission(self.viewer, PERM_REPORT_VIEW_FINANCIAL),
+        )
+
+    def _public_bank_receipt_impacts(self, plan):
+        if not plan:
+            return []
+        if not self.can_view_bank_receipt_impacts:
+            return [{"action": "review", "reason": "订单有台账收款关联，请由有权限的财务人员核对"}]
+        return [{key: row[key] for key in ("action", "reason", "payment_no", "contract_no", "order_amount", "payment_amount")}
+                for row in plan]
+
+    @staticmethod
+    def _paid_after_bank_receipt_plan(paid_amount, plan):
+        return paid_amount - sum(
+            (Decimal(row["order_amount"]) for row in plan if row["action"] != "review"), Decimal("0.00"),
+        )
+
+    def _assert_bank_receipt_edit_totals(self, doc, context):
+        if context["_bank_receipt_plan"] and (
+            doc.total_amount != self._to_decimal(context["after"]["total_amount"])
+            or doc.paid_amount != self._to_decimal(context["after"]["paid_amount"])
+        ):
+            raise OrderItemMutationConflict("订单金额或收款汇总与预检不一致，请重新预检")
+
+    async def _apply_bank_receipt_edit_plan(self, doc, plan, reason, operated_by):
+        result = {"auto_refreshed": [], "pending_review": []}
+        if not plan:
+            return result
+        from app.services.bank_receipt_service import BankReceiptService
+
+        await BankReceiptService(self.db).apply_order_amount_change(
+            doc, plan, f"订单 {doc.doc_no} 金额变更：{reason.strip()}", operated_by,
+        )
+        if not self.can_view_bank_receipt_impacts:
+            result["pending_review"].append({
+                "module": "payments", "record_id": str(doc.id), "record_no": doc.doc_no,
+                "action": "bank_receipt_review", "detail": "收款待财务核对：订单金额变更，台账收款关联仍待处理",
+            })
+            return result
+        for row in plan:
+            action = row["action"]
+            impact = {
+                "module": "payments", "record_id": row["payment_id"], "record_no": row["payment_no"],
+                "action": action, "bank_ledger_entry_id": row["entry_id"], "amount": row["order_amount"],
+                "contract_id": row["contract_id"],
+            }
+            if action == "review":
+                result["pending_review"].append({**impact, "action": "bank_receipt_review",
+                                                "detail": f"收款待财务核对：{row['reason']}"})
+            else:
+                detail = ("已取消收款关联，银行流水恢复待关联" if action == "unlink"
+                          else "已撤回本订单收款分配，原金额转回合同待分配")
+                result["auto_refreshed"].append({**impact, "detail": detail})
+        return result
+
     async def _build_order_item_mutation_context(
         self,
         doc,
@@ -3684,7 +3749,6 @@ class BusinessDocumentService:
         )["total_amount"]
         paid_amount = await self._get_nonvoided_payment_total(doc.id)
         cost_amount = self._to_decimal(getattr(doc, "cost_amount", 0)).quantize(MONEY_QUANTUM)
-        after_unpaid = max(Decimal("0"), after_total - paid_amount).quantize(MONEY_QUANTUM)
         decision = self._order_item_mutation_decision(
             doc,
             relations,
@@ -3693,6 +3757,9 @@ class BusinessDocumentService:
             paid_amount=paid_amount,
         )
         auto_recycle = operation == "delete" and not projected_items
+        bank_plan = await self._bank_receipt_edit_plan(doc, before_total, after_total, auto_recycle=auto_recycle)
+        after_paid = self._paid_after_bank_receipt_plan(paid_amount, bank_plan)
+        after_unpaid = max(Decimal("0"), after_total - after_paid).quantize(MONEY_QUANTUM)
 
         before_unpaid = max(Decimal("0"), before_total - paid_amount).quantize(MONEY_QUANTUM)
         before_financials = {
@@ -3706,9 +3773,9 @@ class BusinessDocumentService:
         }
         after_financials = {
             "total_amount": after_total,
-            "paid_amount": paid_amount,
+            "paid_amount": after_paid,
             "unpaid_amount": after_unpaid,
-                "overpaid_amount": max(Decimal("0"), paid_amount - after_total),
+            "overpaid_amount": max(Decimal("0"), after_paid - after_total),
             "cost_amount": cost_amount,
             "gross_profit": (after_total - cost_amount).quantize(MONEY_QUANTUM),
             "line_count": len(projected_items),
@@ -3742,7 +3809,7 @@ class BusinessDocumentService:
             "changed_fields": changed_fields,
             "decision": decision["decision"],
             "associated_edit_enabled": settings.ORDER_ITEM_ASSOCIATED_EDIT_ENABLED,
-            "requires_confirmation": decision["requires_confirmation"],
+            "requires_confirmation": decision["requires_confirmation"] or bool(bank_plan),
             "requires_high_risk_ack": decision["requires_high_risk_ack"],
             "association_count": decision["association_count"],
             "lock_reasons": decision["lock_reasons"],
@@ -3756,6 +3823,8 @@ class BusinessDocumentService:
             "association_catalog": self._json_safe(relations.get("association_catalog") or []),
             "refresh_plan": self._json_safe(relations.get("association_catalog") or []),
             "relations": self._json_safe(relations),
+            "_bank_receipt_plan": bank_plan,
+            "bank_receipt_impacts": self._public_bank_receipt_impacts(bank_plan),
             "normalized": normalized,
         }
 
@@ -3791,6 +3860,7 @@ class BusinessDocumentService:
             operated_by=operated_by,
         )
         context.pop("normalized", None)
+        context.pop("_bank_receipt_plan")
         return {
             "order_id": str(doc.id),
             "order_no": doc.doc_no,
@@ -4741,8 +4811,10 @@ class BusinessDocumentService:
             and all(operation["operation"] == "delete" for operation in operations)
         )
 
+        bank_plan = await self._bank_receipt_edit_plan(doc, before_total, after_total, auto_recycle=auto_recycle)
+        after_paid = self._paid_after_bank_receipt_plan(paid_amount, bank_plan)
         before_unpaid = max(Decimal("0"), before_total - paid_amount).quantize(MONEY_QUANTUM)
-        after_unpaid = max(Decimal("0"), after_total - paid_amount).quantize(MONEY_QUANTUM)
+        after_unpaid = max(Decimal("0"), after_total - after_paid).quantize(MONEY_QUANTUM)
         item_diffs = []
         for operation in operations:
             projected = operation.get("item") or {}
@@ -4786,9 +4858,9 @@ class BusinessDocumentService:
             },
             "after": {
                 "total_amount": after_total,
-                "paid_amount": paid_amount,
+                "paid_amount": after_paid,
                 "unpaid_amount": after_unpaid,
-                "overpaid_amount": max(Decimal("0"), paid_amount - after_total),
+                "overpaid_amount": max(Decimal("0"), after_paid - after_total),
                 "cost_amount": cost_amount,
                 "gross_profit": (after_total - cost_amount).quantize(MONEY_QUANTUM),
                 "line_count": len(normalized_items),
@@ -4797,7 +4869,7 @@ class BusinessDocumentService:
             "delta": after_total - before_total,
             "decision": decision["decision"],
             "associated_edit_enabled": settings.ORDER_ITEM_ASSOCIATED_EDIT_ENABLED,
-            "requires_confirmation": decision["requires_confirmation"],
+            "requires_confirmation": decision["requires_confirmation"] or bool(bank_plan),
             "requires_high_risk_ack": decision["requires_high_risk_ack"],
             "association_count": decision["association_count"],
             "lock_reasons": decision["lock_reasons"],
@@ -4811,6 +4883,8 @@ class BusinessDocumentService:
             "association_catalog": relations.get("association_catalog") or [],
             "refresh_plan": relations.get("association_catalog") or [],
             "relations": relations,
+            "_bank_receipt_plan": bank_plan,
+            "bank_receipt_impacts": self._public_bank_receipt_impacts(bank_plan),
         }
 
     async def preview_order_edit(
@@ -4853,7 +4927,7 @@ class BusinessDocumentService:
         public_context = {
             key: value
             for key, value in context.items()
-            if key not in {"header", "items", "groups", "operations"}
+            if key not in {"header", "items", "groups", "operations", "_bank_receipt_plan"}
         }
         return {
             "order_id": str(doc.id),
@@ -4976,7 +5050,7 @@ class BusinessDocumentService:
     ) -> dict:
         if not reason or not reason.strip():
             raise ValueError("请填写订单变更原因")
-        doc = await self._get_locked_order(doc_id)
+        doc = await self._get_locked_order(doc_id, edit_amount=True, preview_id=preview_id)
         if not doc:
             raise ValueError("订单不存在")
         already_applied = await self._find_applied_mutation(doc.id, preview_id)
@@ -5024,7 +5098,7 @@ class BusinessDocumentService:
                 operated_by=operated_by,
             )
             if not hmac.compare_digest(expected_hash, plan_hash):
-                raise ValueError("订单影响目录已变化，请重新预检后确认")
+                raise OrderItemMutationConflict("订单影响目录或收款分配已变化，请重新预检后确认")
             if context["requires_high_risk_ack"] and not confirm_high_risk:
                 raise ValueError("高风险关联变更需要明确确认后才能提交")
 
@@ -5033,7 +5107,7 @@ class BusinessDocumentService:
         await StatementService(self.db).capture_confirmed_for_customer(doc.customer_id)
         await self._apply_order_edit_header(doc, context["header"])
         active_items = {item.id: item for item in await self.repo.get_items(doc.id)}
-        refresh_results = []
+        refresh_results = [await self._apply_bank_receipt_edit_plan(doc, context["_bank_receipt_plan"], reason, operated_by)]
         change_batch_id = preview_id or str(uuid4())
         deleted_item_snapshots: list[dict] = []
 
@@ -5137,6 +5211,7 @@ class BusinessDocumentService:
             await self._sync_order_edit_groups(doc.id, context["groups"])
         if context["operations"] or any(field in context["header"] for field in ("discount_amount", "tax_rate")):
             await self._recalculate_order_financials(doc)
+            self._assert_bank_receipt_edit_totals(doc, context)
         else:
             doc.updated_at = datetime.now()
             await self.db.flush()
@@ -5286,7 +5361,7 @@ class BusinessDocumentService:
     ) -> dict:
         if not reason or not reason.strip():
             raise ValueError("请填写订单明细变更原因")
-        doc = await self._get_locked_order(doc_id)
+        doc = await self._get_locked_order(doc_id, edit_amount=True, preview_id=preview_id)
         if not doc:
             raise ValueError("订单不存在")
         already_applied = await self._find_applied_mutation(doc.id, preview_id)
@@ -5339,6 +5414,7 @@ class BusinessDocumentService:
         before_snapshot = self._to_detail(doc)
         from app.services.payment_service import StatementService
         await StatementService(self.db).capture_confirmed_for_customer(doc.customer_id)
+        bank_refresh = await self._apply_bank_receipt_edit_plan(doc, context["_bank_receipt_plan"], reason, operated_by)
         normalized = context["normalized"]
         deleted_item_snapshots: list[dict] = []
         if operation == "add":
@@ -5367,6 +5443,7 @@ class BusinessDocumentService:
             raise ValueError("不支持的订单明细操作")
 
         await self._recalculate_order_financials(doc)
+        self._assert_bank_receipt_edit_totals(doc, context)
         change_batch_id = preview_id or str(uuid4())
         refresh_result = await self._apply_order_item_refresh(
             doc,
@@ -5390,6 +5467,10 @@ class BusinessDocumentService:
         )
         task_scope_snapshots: list[dict] = []
         cancel_snapshot = None
+        for bucket, entries in bank_refresh.items():
+            if entries:
+                refresh_result.setdefault(bucket, []).extend(entries)
+
         if auto_recycled:
             recycle_result = await self._close_empty_order_task_scopes(
                 doc,

@@ -337,10 +337,10 @@ class PaymentService:
         return self._to_dict(payment)
 
     async def void_payment(self, payment_id: UUID, reason: str, *, bank_ledger_entry_id: UUID | None = None) -> dict:
-        reason = reason.strip()
-        if not reason:
-            raise ValueError("作废原因不能为空")
+        payment = await self.lock_payment_for_void(payment_id)
+        return await self.void_locked_payment(payment, reason, bank_ledger_entry_id=bank_ledger_entry_id)
 
+    async def lock_payment_for_void(self, payment_id: UUID) -> Payment:
         snapshot = await self.repo.get_by_id(payment_id)
         if not snapshot:
             raise ValueError("收款记录不存在")
@@ -387,6 +387,19 @@ class PaymentService:
             latest_contract_ids.update(await self.repo.get_contract_ids_for_document(p.document_id))
         if latest_order_ids != order_ids or latest_contract_ids != contract_ids:
             raise ValueError("收款归属已变化，请刷新后重试")
+        return p
+
+    async def has_active_refunds(self, payment_id: UUID) -> bool:
+        from sqlalchemy import exists
+
+        return (await self.db.execute(select(exists().where(
+            Payment.reference_payment_id == payment_id, Payment.active()
+        )))).scalar() is True
+
+    async def void_locked_payment(self, p: Payment, reason: str, *, bank_ledger_entry_id: UUID | None = None) -> dict:
+        reason = reason.strip()
+        if not reason:
+            raise ValueError("作废原因不能为空")
         if _uuid_or_none(getattr(p, "archive_batch_id", None)):
             raise ValueError("历史归档收款仅供核对")
         if _uuid_or_none(getattr(p, "bank_ledger_entry_id", None)) != bank_ledger_entry_id:
@@ -394,10 +407,7 @@ class PaymentService:
         if p.is_voided:
             raise ValueError("该收款已作废")
 
-        from sqlalchemy import exists
-        has_refunds = (await self.db.execute(select(exists().where(
-            Payment.reference_payment_id == p.id, Payment.active())))).scalar()
-        if has_refunds is True:
+        if await self.has_active_refunds(p.id):
             raise ValueError("该收款已有实际退款，请先核对退款流水，不能直接作废原收款")
 
         raw_allocations = getattr(p, "allocations", None)

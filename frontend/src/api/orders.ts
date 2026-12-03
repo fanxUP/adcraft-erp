@@ -316,7 +316,7 @@ export interface OrderDeletePreview { order_id: string; order_no: string; before
 export interface OrderAction { id: string; batch_id: string; module: string; record_no?: string; detail: string; status: string; resolution?: string; can_resolve: boolean; resolve_reason?: string }
 export interface OrderFunds extends OrderFinancialValues {
   use_contract_receipts: boolean
-  payments: Array<{ id: string; payment_no: string; amount: number; record_type: string; is_voided: boolean; paid_at?: string; remark?: string }>
+  payments: Array<{ id: string; payment_no: string; amount: number; order_allocated_amount: number; record_type: string; is_voided: boolean; paid_at?: string; remark?: string }>
 }
 export function previewOrderDelete(id: string, data: OrderDeletePayload) { return post<OrderDeletePreview>(`/orders/${id}/delete-preview`, data) }
 export function getOrderActions(id: string) { return get<OrderAction[]>(`/orders/${id}/change-actions`) }

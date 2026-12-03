@@ -131,10 +131,14 @@
                   <el-tag size="small" :type="row.entry_type === 'opening_balance' ? 'info' : row.entry_type === 'manual' ? 'warning' : 'success'">{{ row.source_label }}</el-tag>
                 </template>
               </el-table-column>
-              <el-table-column label="操作" width="150" fixed="right">
+              <el-table-column label="操作" width="280" fixed="right">
                 <template #default="{ row }">
-                  <el-button text type="primary" @click="showAccountLedger(row.account_id)">查看账户</el-button>
-                  <el-button v-if="canOpenCashSource(row)" text type="primary" @click="openCashSource(row)">查看来源</el-button>
+                  <div class="ledger-row-actions">
+                    <el-button text type="primary" @click="showAccountLedger(row.account_id)">查看账户</el-button>
+                    <el-button v-if="canOpenCashSource(row)" text type="primary" @click="openCashSource(row)">查看来源</el-button>
+                    <el-button v-if="row.receipt_linked && canReadBankReceipt" text type="primary" @click="openReceivables(row.id)">查看应收</el-button>
+                    <el-button v-if="row.receipt_linked && canUnlinkBankReceipt" text type="danger" :disabled="mutating" @click="cancelReceiptAssociation(row.id)">取消关联</el-button>
+                  </div>
                 </template>
               </el-table-column>
               <template #empty>
@@ -242,14 +246,15 @@
               <el-table-column label="操作" width="205" fixed="right">
                 <template #default="{ row }">
                   <div v-if="row.entry_type === 'manual'" class="ledger-row-actions">
-                    <el-button v-if="row.income_amount > 0 && row.category === MAIN_BUSINESS_INCOME && auth.can('payment:read')" text type="primary" @click="openReceivables(row.id)">
+                    <el-button v-if="row.income_amount > 0 && row.category === MAIN_BUSINESS_INCOME && canReadBankReceipt" text type="primary" @click="openReceivables(row.id)">
                       {{ row.receipt_linked ? '查看应收' : '去关联' }}
                     </el-button>
+                    <el-button v-if="row.receipt_linked && canUnlinkBankReceipt" text type="danger" :disabled="mutating" @click="cancelReceiptAssociation(row.id)">取消关联</el-button>
                     <template v-if="canCreateEntry && !row.receipt_linked">
                       <el-button text type="primary" :disabled="mutating" @click="openEditEntry(account, row)">编辑</el-button>
                       <el-button text type="danger" :disabled="mutating" @click="deleteManualEntry(account, row)">删除</el-button>
                     </template>
-                    <span v-else-if="row.receipt_linked && !auth.can('payment:read')">已关联</span>
+                    <span v-else-if="row.receipt_linked && !canReadBankReceipt">已关联</span>
                   </div>
                   <el-button v-else-if="canOpenCashSource(row)" text type="primary" @click="openCashSource(row)">查看来源</el-button>
                   <span v-else-if="!isLedgerSummaryRow(row)">—</span>
@@ -500,6 +505,7 @@ import { newRequestId } from '@/utils/requestId'
 import { latestRequest } from '@/utils/expenditure'
 import { expenditureSourceTarget } from '@/utils/expenditure'
 import { formatMoney } from '@/utils/format'
+import { confirmBankReceiptUnlink } from '@/utils/bankReceiptUnlink'
 import ExpenditureTable from '@/components/payments/ExpenditureTable.vue'
 
 const INTERNAL_TRANSFER_CATEGORY = '内部账户调拨'
@@ -527,6 +533,8 @@ const route = useRoute()
 const router = useRouter()
 const canReadPayments = computed(() => auth.can('expense:read'))
 const canReadAccounts = computed(() => auth.canAll(['company_account:read', 'expense:read', 'company_account:ledger_read']))
+const canReadBankReceipt = computed(() => auth.canAll(['payment:read', 'company_account:ledger_read']))
+const canUnlinkBankReceipt = computed(() => canReadBankReceipt.value && auth.can('payment:void'))
 type LedgerSection = 'accounts' | 'payments' | 'unassigned' | 'undated'
 const activeSection = computed<LedgerSection>({
   get: () => {
@@ -842,6 +850,16 @@ function openEntry(account: CompanyAccount) {
 const returnToReceivables = ref(false)
 function openReceivables(entryId: string) {
   void router.push({ name: 'ReceivablesView', query: { section: 'payments', bank_entry_id: entryId } })
+}
+
+async function cancelReceiptAssociation(entryId: string) {
+  if (mutating.value) return
+  mutating.value = true
+  try {
+    if (await confirmBankReceiptUnlink(entryId)) await loadLedger()
+  } finally {
+    mutating.value = false
+  }
 }
 
 async function openGuidedReceipt() {
