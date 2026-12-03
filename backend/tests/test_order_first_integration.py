@@ -486,6 +486,77 @@ async def test_completed_quantity_increase_creates_only_delta_scope(fixture_db):
     assert len(links) == 1 and links[0].planned_quantity == 2 and links[0].completed_quantity == 0
 
 
+async def test_order_rename_is_visible_on_existing_task_pages(fixture_db):
+    from fastapi import FastAPI
+    from httpx import ASGITransport, AsyncClient
+
+    from app.api import orders, tasks
+    from app.core.database import get_db
+    from app.core.deps import get_current_user
+    from app.models.task import DesignTask, InstallationTask, ProductionTask
+
+    db, management, customer = fixture_db
+    order = await create_order(management, customer, project_name="原订单项目名称")
+    doc = await db.get(BusinessDocument, UUID(order["id"]))
+    doc.status = "designing"
+    task_fields = {
+        "document_id": doc.id, "customer_id": customer.id,
+        "project_name": "历史任务名称", "progress_pct": 100,
+    }
+    stages = [
+        ("design", DesignTask(design_no="RENAME-D", status="confirmed", **task_fields)),
+        ("production", ProductionTask(production_no="RENAME-P", status="completed", **task_fields)),
+        ("installation", InstallationTask(installation_no="RENAME-I", status="completed", **task_fields)),
+    ]
+    db.add_all([task for _, task in stages])
+    await db.flush()
+    current = await management.documents.get_by_id(doc.id)
+
+    app = FastAPI()
+    for router in (orders.router, tasks.design_router, tasks.prod_router, tasks.inst_router):
+        app.include_router(router, prefix="/api/v1")
+
+    async def database():
+        yield db
+
+    app.dependency_overrides[get_db] = database
+    app.dependency_overrides[get_current_user] = lambda: management.viewer
+    order_url = f"/api/v1/orders/{doc.id}"
+    new_name = "修改后的订单项目名称"
+    payload = {
+        "header": {"project_name": new_name},
+        "items": current["items"],
+        "groups": current["groups"],
+        "expected_updated_at": current["updated_at"],
+        "reason": "更正项目名称",
+    }
+
+    async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
+        first_task = await client.get(f"/api/v1/design-tasks/{stages[0][1].id}")
+        assert first_task.json()["data"]["project_name"] == current["project_name"]
+
+        response = await client.post(f"{order_url}/items/batch-preview", json=payload)
+        preview = response.json()["data"]
+        assert preview["can_apply"], preview["lock_reasons"]
+        payload.update({key: preview[key] for key in ("preview_id", "plan_hash", "preview_expires_at")})
+        response = await client.post(f"{order_url}/items/batch", json={**payload, "confirm_high_risk": True})
+        saved_order = response.json()["data"]
+        assert saved_order["project_name"] == new_name
+
+        response = await client.get(order_url)
+        reloaded_order = response.json()["data"]
+        for kind, task in stages:
+            listed = await client.get(f"/api/v1/{kind}-tasks/", params={"order_id": str(doc.id)})
+            detail = await client.get(f"/api/v1/{kind}-tasks/{task.id}")
+            assert [(row["project_name"], row["status"]) for row in listed.json()["data"]["items"]] == [
+                (new_name, task.status)
+            ]
+            assert detail.json()["data"]["project_name"] == new_name
+            assert saved_order[f"{kind}_tasks"][0]["project_name"] == new_name
+            assert reloaded_order[f"{kind}_tasks"][0]["project_name"] == new_name
+            assert task.project_name == task_fields["project_name"]
+
+
 async def test_delete_retains_money_and_restore_only_its_own_tasks(fixture_db):
     from app.models.task import ProductionTask
     from app.models.acceptance import AcceptanceForm
@@ -1006,12 +1077,13 @@ async def test_board_employee_scope_overdue_review_and_financial_actions(fixture
     from app.models.task import DesignTask
     from app.models.employee import Employee
     from app.models.order_task_assignee import OrderTaskAssignee
+    from app.services.employee_service import EmployeeService
     from app.services.task_queue_service import list_task_queue
     db, service, customer = fixture_db
     created = await create_order(service, customer)
     doc = await db.get(BusinessDocument, UUID(created['id']))
     doc.status = 'designing'
-    task = DesignTask(design_no='SCOPE-D', document_id=doc.id, customer_id=customer.id, project_name=doc.project_name,
+    task = DesignTask(design_no='SCOPE-D', document_id=doc.id, customer_id=customer.id, project_name='历史任务名称',
         status='in_progress', progress_pct=25, planned_end_at=datetime(2020, 1, 1), scope_closed_reason='订单变更待复核：核对新尺寸')
     db.add(task)
     employee = Employee(employee_no='TEST-E', name='执行人', user_id=service.viewer.id, is_active=True, employment_status='active')
@@ -1022,6 +1094,10 @@ async def test_board_employee_scope_overdue_review_and_financial_actions(fixture
     viewer = board_viewer(service.viewer.id, 'task_queue:read', 'design_task:read')
     rows, total = await list_task_queue(db, page=1, page_size=20, overdue=True, viewer=viewer)
     assert total == 1 and rows[0]['is_overdue']
+    handover = await EmployeeService(db).handover(employee.id)
+    assert [(row["id"], row["project_name"]) for row in handover["tasks"]] == [
+        (str(task.id), doc.project_name)
+    ]
     assert rows[0]['review_required'] and '核对新尺寸' in rows[0]['review_reason']
     assert await list_task_queue(db, page=1, page_size=20, overdue=False, viewer=viewer) == ([], 0)
     viewer.id = uuid4()

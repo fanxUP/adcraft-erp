@@ -2405,7 +2405,8 @@ async def _enrich_task_order(
         "d.doc_no, "
         "COALESCE(NULLIF(BTRIM(d.customer_name), ''), "
         "NULLIF(BTRIM(c.name), '')) AS customer_name, "
-        "d.department, d.contact_person, d.contact_phone"
+        "d.department, d.contact_person, d.contact_phone, "
+        "CASE WHEN d.doc_type = 'order' THEN d.project_name END AS order_project_name"
     )
     if can_view_order_price:
         order_columns += ", d.total_amount"
@@ -2422,12 +2423,14 @@ async def _enrich_task_order(
         task_dict["order_no"] = row[0]
         task_dict["customer_name"] = row[1]
         task_dict["department"] = row[2]
+        if row[5] is not None:
+            task_dict["project_name"] = row[5]
         # Installation tasks can have a task-specific现场联系人; design and
         # production tasks use the order contact as their shared source.
         task_dict["contact_name"] = task_dict.get("contact_name") or row[3]
         task_dict["contact_phone"] = task_dict.get("contact_phone") or row[4]
         if can_view_order_price:
-            task_dict["total_amount"] = float(row[5]) if row[5] is not None else None
+            task_dict["total_amount"] = float(row[6]) if row[6] is not None else None
         task_dict["source"] = "订单"
     # Resolve assigned_to user name
     assigned_to = task_dict.get("assigned_to")

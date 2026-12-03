@@ -63,10 +63,12 @@ async def test_task_order_enrichment_omits_order_total_without_permission():
         "设计部",
         "王老师",
         "13800138000",
+        "订单项目名称",
     )
     db.execute = AsyncMock(return_value=query_result)
     payload = {
         "document_id": str(ORDER_ID),
+        "project_name": "历史任务名称",
         "total_amount": 12345.67,
     }
 
@@ -74,6 +76,7 @@ async def test_task_order_enrichment_omits_order_total_without_permission():
 
     assert "total_amount" not in result
     assert result["order_no"] == "O20260910-0001"
+    assert result["project_name"] == "订单项目名称"
     assert result["contact_name"] == "王老师"
     assert result["contact_phone"] == "13800138000"
     assert "total_amount" not in str(db.execute.await_args.args[0])
@@ -89,9 +92,10 @@ async def test_task_order_enrichment_uses_related_customer_when_snapshot_is_empt
         "第二十六中学",
         "王老师",
         "13800138000",
+        None,
     )
     db.execute = AsyncMock(return_value=query_result)
-    payload = {"document_id": str(ORDER_ID)}
+    payload = {"document_id": str(ORDER_ID), "project_name": "历史任务名称"}
 
     result = await _enrich_task_order(db, payload, viewer=_viewer())
 
@@ -99,6 +103,7 @@ async def test_task_order_enrichment_uses_related_customer_when_snapshot_is_empt
     assert "LEFT JOIN customers" in query
     assert "COALESCE" in query
     assert result["customer_name"] == "新疆知味居经营管理有限公司"
+    assert result["project_name"] == "历史任务名称"
 
 
 @pytest.mark.asyncio
@@ -111,6 +116,7 @@ async def test_task_order_enrichment_keeps_order_total_for_explicit_permission()
         "财务部",
         "李经理",
         "13900139000",
+        "订单项目名称",
         12345.67,
     )
     db.execute = AsyncMock(return_value=query_result)

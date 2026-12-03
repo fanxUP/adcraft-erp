@@ -689,6 +689,12 @@ class OutsourceService:
                 result.add(parsed)
         return result
 
+    @staticmethod
+    def _linked_project_name(source: dict | None, document: dict | None) -> str | None:
+        if document and document.get("doc_type") == "order":
+            return document.get("project_name")
+        return (source or {}).get("project_name") or (document or {}).get("project_name")
+
     def _task_group_to_dict(
         self,
         row,
@@ -760,10 +766,7 @@ class OutsourceService:
             related_doc_type = identity.get("related_doc_type")
         if related_doc_type is None and source_document_id:
             related_doc_type = "order"
-        related_project_name = (
-            (source.get("project_name") if source else None)
-            or (document.get("project_name") if document else None)
-        )
+        related_project_name = self._linked_project_name(source, document)
         related_project_amount = (
             self._to_money(document.get("total_amount"))
             if document and document.get("total_amount") is not None
@@ -1236,7 +1239,7 @@ class OutsourceService:
                     "label": f"{source_type_label}任务",
                     "id": str(task.source_task_id),
                     "business_no": source.get("business_no"),
-                    "name": source.get("project_name"),
+                    "name": self._linked_project_name(source, document_contexts.get(source.get("document_id"))),
                     "status": source.get("status"),
                 })
             if task.related_doc_id:

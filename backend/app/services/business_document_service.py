@@ -5887,15 +5887,15 @@ class BusinessDocumentService:
                 "delivery_deadline": d.delivery_deadline.isoformat() if d.delivery_deadline else None,
                 "installation_address": d.installation_address,
                 "design_tasks": [
-                    {"id": str(t.id), "design_no": t.design_no, "status": t.status, "project_name": t.project_name}
+                    {"id": str(t.id), "design_no": t.design_no, "status": t.status, "project_name": d.project_name}
                     for t in (d.design_tasks or [])
                 ],
                 "production_tasks": [
-                    {"id": str(t.id), "production_no": t.production_no, "status": t.status, "project_name": t.project_name}
+                    {"id": str(t.id), "production_no": t.production_no, "status": t.status, "project_name": d.project_name}
                     for t in (d.production_tasks or [])
                 ],
                 "installation_tasks": [
-                    {"id": str(t.id), "installation_no": t.installation_no, "status": t.status, "project_name": t.project_name}
+                    {"id": str(t.id), "installation_no": t.installation_no, "status": t.status, "project_name": d.project_name}
                     for t in (d.installation_tasks or [])
                 ],
             })

@@ -294,7 +294,7 @@ async def test_list_task_groups_resolves_source_business_number_and_summaries(se
         task_id=SAMPLE_TASK_ID,
         design_no="D20260903-0001",
         order_id=SAMPLE_ORDER_ID,
-        project_name="测试设计项目",
+        project_name="改名前的设计项目",
         status="in_progress",
     )
     source_result = MagicMock()
@@ -1072,7 +1072,7 @@ async def test_recycle_list_includes_human_readable_linked_business_records(serv
         id=source_task_id,
         design_no="D20261023-0001",
         status="in_progress",
-        project_name="奖牌项目",
+        project_name="改名前的奖牌项目",
         document_id=SAMPLE_ORDER_ID,
     )
     document = SimpleNamespace(

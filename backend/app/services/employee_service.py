@@ -1,7 +1,7 @@
 import logging
 from datetime import datetime, date
 from uuid import UUID
-from sqlalchemy import exists, select
+from sqlalchemy import exists, func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 from app.repositories.employee_repo import EmployeeRepository
 from app.services.number_generator import generate_employee_no
@@ -109,6 +109,7 @@ class EmployeeService:
         await self.db.flush()
 
     async def handover(self, eid, include_salary=False):
+        from app.models.business_document import BusinessDocument
         from app.models.task import DesignTask, ProductionTask, InstallationTask
         from app.models.order_task_assignee import OrderTaskAssignee
         from app.models.salary import SalaryRecord
@@ -125,10 +126,15 @@ class EmployeeService:
             conditions = [model.document_id.in_(assigned_docs)]
             if employee.user_id:
                 conditions.append(model.assigned_to == employee.user_id)
-            rows = (await self.db.execute(select(model).where(or_(*conditions),
-                model.scope_status == "active", model.status.notin_(["completed", "confirmed", "cancelled", "rolled_back"])))).scalars().unique().all()
-            tasks.extend(dict(id=str(t.id), task_no=getattr(t, no), task_type=label, project_name=t.project_name,
-                url=f"/{path}/{t.id}") for t in rows)
+            project_name = func.coalesce(BusinessDocument.project_name, model.project_name)
+            rows = (await self.db.execute(
+                select(model, project_name)
+                .outerjoin(BusinessDocument, (BusinessDocument.id == model.document_id) & (BusinessDocument.doc_type == "order"))
+                .where(or_(*conditions), model.scope_status == "active",
+                       model.status.notin_(["completed", "confirmed", "cancelled", "rolled_back"]))
+            )).unique().all()
+            tasks.extend(dict(id=str(t.id), task_no=getattr(t, no), task_type=label, project_name=name,
+                url=f"/{path}/{t.id}") for t, name in rows)
         unpaid = []
         if include_salary:
             for record in (await self.db.execute(select(SalaryRecord).where(SalaryRecord.employee_id == eid))).scalars().all():
