@@ -104,6 +104,7 @@ async def _run(args: argparse.Namespace) -> dict:
         BusinessDocumentStatusLog,
         BusinessDocumentVersion,
     )
+    from app.models.finance_category import FinanceCategory  # noqa: F401
     from app.models.operation_log import OperationLog
     from app.models.task import DesignTask, InstallationTask, ProductionTask
     from app.models.task_item_status_log import TaskItemStatusLog
