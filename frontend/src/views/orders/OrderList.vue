@@ -33,6 +33,9 @@
 
     <el-table :data="list" v-loading="loading" stripe style="margin-top: 16px">
       <el-table-column prop="order_no" label="订单编号" width="180" />
+      <el-table-column label="下单日期" width="120">
+        <template #default="{ row }">{{ formatDate(row.order_date) }}</template>
+      </el-table-column>
       <el-table-column prop="customer_name" label="客户名称" width="160" />
       <el-table-column prop="department" label="部门/科室" width="120" />
       <el-table-column prop="project_name" label="项目名称" min-width="200" />
@@ -49,16 +52,6 @@
       </el-table-column>
       <el-table-column label="未收" width="120">
         <template #default="{ row }">¥ {{ row.unpaid_amount?.toFixed(2) }}</template>
-      </el-table-column>
-      <el-table-column label="毛利" width="120">
-        <template #default="{ row }">
-          <span :style="{ color: (row.gross_profit || 0) >= 0 ? 'var(--el-color-success)' : 'var(--el-color-danger)' }">
-            ¥ {{ row.gross_profit?.toFixed(2) }}
-          </span>
-        </template>
-      </el-table-column>
-      <el-table-column label="下单日期" width="120">
-        <template #default="{ row }">{{ formatDate(row.order_date) }}</template>
       </el-table-column>
       <el-table-column label="操作" width="240" fixed="right">
         <template #default="{ row }">
