@@ -211,25 +211,43 @@ class OrderManagementService:
                 # progression existed, and only when a stage has one clear
                 # successful candidate. Missing links on newer/duplicate tasks
                 # are ambiguous, so leave them for explicit historical review.
-                legacy_candidates = [
+                unscoped_tasks = [
                     task for task in tasks
-                    if task.created_at is not None
-                    and task.created_at < LEGACY_ITEM_SCOPE_CUTOFF
-                    and task.id not in tasks_with_any_link_rows[kind]
+                    if task.id not in tasks_with_any_link_rows[kind]
                     and getattr(task, "order_item_id", None) is None
                     and getattr(task, "scope_status", "active")
                     not in ("empty_after_item_delete", "withdrawn")
+                    and getattr(task, "status", None) != "cancelled"
+                ]
+                legacy_candidates = [
+                    task for task in unscoped_tasks
+                    if task.created_at is not None
+                    and task.created_at < LEGACY_ITEM_SCOPE_CUTOFF
                     and getattr(task, "status", None)
                     in successful_terminal_statuses[kind]
                 ]
-                if len(legacy_candidates) > 1:
+                legacy_candidate_ids = {task.id for task in legacy_candidates}
+                ambiguous_tasks = [
+                    task for task in unscoped_tasks
+                    if task.id not in legacy_candidate_ids
+                ]
+                if len(legacy_candidates) > 1 or ambiguous_tasks:
+                    task_numbers = [
+                        getattr(task, {
+                            "design": "design_no",
+                            "production": "production_no",
+                            "installation": "installation_no",
+                        }[kind], str(task.id))
+                        for task in [*legacy_candidates, *ambiguous_tasks]
+                    ]
                     refresh.setdefault("pending_review", []).append({
                         "module": "execution",
                         "record_id": str(doc.id),
                         "record_no": doc.doc_no,
                         "detail": (
-                            f"{kind} 阶段有多个缺少明细范围的历史终态任务，"
-                            "本次未自动推断其订单明细范围，请人工核对后补录。"
+                            f"{kind} 阶段有无法唯一确认明细范围的任务"
+                            f"（{'、'.join(task_numbers)}），本次未自动推断，"
+                            "请人工核对后补录。"
                         ),
                     })
                     legacy_candidates = []
@@ -250,6 +268,7 @@ class OrderManagementService:
                             scope_snapshot=self.documents._json_safe({
                                 **old_item,
                                 "task_origin": "legacy_completed_order_scope",
+                                "item_completion_time": "unknown",
                             }),
                         )
                         self.db.add(link)
@@ -288,7 +307,17 @@ class OrderManagementService:
                 if link.planned_quantity is None:
                     link.planned_quantity = Decimal(str(old.get("quantity") or item.quantity))
                 status = link.item_status or task.status
-                if status in {"confirmed", "completed"} and link.completed_quantity is None:
+                scope_snapshot = link.scope_snapshot or {}
+                historical_quantity_unknown = (
+                    scope_snapshot.get("item_completion_time") == "unknown"
+                    or scope_snapshot.get("task_origin")
+                    in {"legacy_completed_order_scope", "legacy_order_completion_backfill"}
+                )
+                if (
+                    status in {"confirmed", "completed"}
+                    and link.completed_quantity is None
+                    and not historical_quantity_unknown
+                ):
                     link.completed_quantity = link.planned_quantity
                 elif status == "pending" and link.completed_quantity is None:
                     link.completed_quantity = Decimal("0")
