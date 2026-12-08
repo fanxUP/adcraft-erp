@@ -18,6 +18,10 @@ from app.repositories.payment_repo import PaymentRepository
 from app.services.quote_calculation import calculate_quote_totals, normalize_quote_item_data
 
 ZERO = Decimal("0.00")
+# The item-scoped execution workflow shipped on 2026-09-08. Older unlinked
+# tasks are whole-order tasks only when there is exactly one successful legacy
+# candidate for that stage; newer unlinked tasks are treated as ambiguous.
+LEGACY_ITEM_SCOPE_CUTOFF = datetime(2026, 9, 8)
 
 
 def money(value):
@@ -167,13 +171,14 @@ class OrderManagementService:
         await self.db.flush()
 
     async def sync_execution(self, doc, batch_id, operations, before, refresh):
-        """Refresh open demand; keep terminal scopes as historical work facts."""
+        """Refresh open demand while preserving completed legacy order scopes."""
         from app.models.task import DesignTask, ProductionTask, InstallationTask
         from app.models.task_order_item_link import TaskOrderItemLink
         from app.services.number_generator import generate_design_no, generate_production_no, generate_installation_no
         from app.services.business_document_service import TASK_REVIEW_ITEM_FIELDS
         if doc.status in {"pending_confirm", "cancelled"}:
             return
+        was_completed = doc.status == "completed"
         originals = {item["id"]: item for item in (before or {}).get("items", [])}
         active = {str(item.id): item for item in await self.documents.repo.get_items(doc.id)}
         execution_ops = [op for op in operations if op["operation"] == "add" or
@@ -182,13 +187,88 @@ class OrderManagementService:
                       ("production", ProductionTask, "production_no", generate_production_no),
                       ("installation", InstallationTask, "installation_no", generate_installation_no)]
         all_links = []
+        tasks_with_any_link_rows: dict[str, set] = {kind: set() for kind, *_ in task_specs}
         for kind, model, _, _ in task_specs:
             tasks = (await self.db.execute(select(model).where(model.document_id == doc.id).with_for_update())).scalars().all()
             task_by_id = {task.id: task for task in tasks}
             if task_by_id:
-                links = (await self.db.execute(select(TaskOrderItemLink).where(TaskOrderItemLink.task_type == kind,
-                    TaskOrderItemLink.task_id.in_(task_by_id), TaskOrderItemLink.link_status == "active").with_for_update())).scalars().all()
-                all_links += [(kind, task_by_id[link.task_id], link) for link in links]
+                link_rows = (await self.db.execute(select(TaskOrderItemLink).where(
+                    TaskOrderItemLink.task_type == kind,
+                    TaskOrderItemLink.task_id.in_(task_by_id),
+                ).with_for_update())).scalars().all()
+                for link in link_rows:
+                    tasks_with_any_link_rows[kind].add(link.task_id)
+                    if link.link_status in (None, "active"):
+                        all_links.append((kind, task_by_id[link.task_id], link))
+
+            successful_terminal_statuses = {
+                "design": {"confirmed", "completed"},
+                "production": {"completed"},
+                "installation": {"completed"},
+            }
+            if was_completed and execution_ops and originals:
+                # Legacy whole-order semantics are valid only before item-level
+                # progression existed, and only when a stage has one clear
+                # successful candidate. Missing links on newer/duplicate tasks
+                # are ambiguous, so leave them for explicit historical review.
+                legacy_candidates = [
+                    task for task in tasks
+                    if task.created_at is not None
+                    and task.created_at < LEGACY_ITEM_SCOPE_CUTOFF
+                    and task.id not in tasks_with_any_link_rows[kind]
+                    and getattr(task, "order_item_id", None) is None
+                    and getattr(task, "scope_status", "active")
+                    not in ("empty_after_item_delete", "withdrawn")
+                    and getattr(task, "status", None)
+                    in successful_terminal_statuses[kind]
+                ]
+                if len(legacy_candidates) > 1:
+                    refresh.setdefault("pending_review", []).append({
+                        "module": "execution",
+                        "record_id": str(doc.id),
+                        "record_no": doc.doc_no,
+                        "detail": (
+                            f"{kind} 阶段有多个缺少明细范围的历史终态任务，"
+                            "本次未自动推断其订单明细范围，请人工核对后补录。"
+                        ),
+                    })
+                    legacy_candidates = []
+                for task in legacy_candidates:
+                    mapped_item_ids = []
+                    for position, (raw_item_id, old_item) in enumerate(originals.items()):
+                        item_id = str(raw_item_id)
+                        if item_id not in active:
+                            continue
+                        link = TaskOrderItemLink(
+                            task_type=kind,
+                            task_id=task.id,
+                            order_item_id=UUID(item_id),
+                            position=position,
+                            item_status=task.status,
+                            item_progress_pct=100,
+                            item_completed_at=None,
+                            scope_snapshot=self.documents._json_safe({
+                                **old_item,
+                                "task_origin": "legacy_completed_order_scope",
+                            }),
+                        )
+                        self.db.add(link)
+                        all_links.append((kind, task, link))
+                        mapped_item_ids.append(item_id)
+                    if mapped_item_ids:
+                        tasks_with_any_link_rows[kind].add(task.id)
+                        refresh.setdefault("task_scope_snapshots", []).append({
+                            "task_type": kind,
+                            "task_id": str(task.id),
+                            "task_no": getattr(task, {
+                                "design": "design_no",
+                                "production": "production_no",
+                                "installation": "installation_no",
+                            }[kind], None),
+                            "source": "legacy_completed_order_scope",
+                            "order_item_ids": mapped_item_ids,
+                        })
+
             for task in tasks:
                 if task.status not in {"confirmed", "completed", "cancelled"}:
                     task.project_name, task.customer_id = doc.project_name, doc.customer_id
@@ -213,7 +293,7 @@ class OrderManagementService:
                 elif status == "pending" and link.completed_quantity is None:
                     link.completed_quantity = Decimal("0")
             terminals = bool(links) and all((link.item_status or task.status) in {"confirmed", "completed", "cancelled"} for _, task, link in links)
-            if op["operation"] == "add" or terminals or (doc.status == "completed" and not links):
+            if op["operation"] == "add" or terminals or (was_completed and not links):
                 fields = set(op.get("changed_fields", ())) - {"quantity"}
                 quantity_only = op["operation"] != "add" and not (fields & TASK_REVIEW_ITEM_FIELDS)
                 delta = Decimal(str(item.quantity)) - Decimal(str(old.get("quantity") or 0))
@@ -254,7 +334,7 @@ class OrderManagementService:
                 self.db.add(TaskOrderItemLink(task_type=kind, task_id=task.id, order_item_id=item.id,
                     position=index, item_status="pending", item_progress_pct=0, planned_quantity=quantity,
                     completed_quantity=0, scope_snapshot={**self.documents._item_snapshot(item), "task_origin": "order_followup"}))
-            if doc.status == "completed":
+            if was_completed:
                 doc.status = "designing"
                 await self.documents.repo.create_status_log(doc.id, "completed", doc.status,
                     "订单有新增执行范围，原完成记录保留", getattr(self.viewer, "id", None))

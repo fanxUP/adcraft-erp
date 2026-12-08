@@ -2242,6 +2242,7 @@ async def _link_historical_task_items(
         },
     )
     setattr(task, "_linked_order_item_ids", item_ids)
+    await reconcile_order_execution_stage(db, task.document_id, operated_by)
     return item_ids
 
 
@@ -3311,6 +3312,41 @@ async def _maybe_complete_order(db: AsyncSession, doc_id: UUID, operated_by: UUI
         # Keep the task update successful if an unrelated order guard blocks
         # aggregate completion. The order can still be advanced manually.
         return
+
+
+async def reconcile_order_execution_stage(
+    db: AsyncSession,
+    doc_id: UUID,
+    operated_by: UUID | None = None,
+) -> None:
+    """Advance an order after an explicit historical scope backfill.
+
+    Use the same item-scoped completion predicates and status-log writer as
+    live task transitions. The final hop avoids reissuing a payment reminder
+    when an already-completed order is being reconciled from historical facts.
+    """
+    from app.models.task import DesignTask, InstallationTask, ProductionTask
+
+    reason = "历史任务范围补录后，系统同步订单执行阶段"
+    for from_status, to_status, model, terminal_statuses in (
+        ("designing", "in_production", DesignTask, {"confirmed", "completed", "cancelled"}),
+        ("in_production", "in_installation", ProductionTask, {"completed", "cancelled"}),
+        ("in_installation", "completed", InstallationTask, {"completed", "cancelled"}),
+    ):
+        if to_status == "completed" and not await _all_execution_tasks_completed(
+            db, doc_id
+        ):
+            continue
+        await _maybe_advance_order_stage(
+            db,
+            doc_id,
+            from_status,
+            to_status,
+            model,
+            terminal_statuses,
+            reason,
+            operated_by,
+        )
 
 
 TASK_ROLLBACK_TARGET_TYPES = {
