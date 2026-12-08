@@ -23,6 +23,7 @@ from uuid import UUID
 PROJECT_ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(PROJECT_ROOT))
 sys.path.insert(0, str(PROJECT_ROOT / "backend"))
+sys.path.insert(0, str(PROJECT_ROOT / "scripts"))
 os.chdir(PROJECT_ROOT)
 
 ORDER_NO = "O20260706-0005"
@@ -73,7 +74,7 @@ def _verify_backup(args: argparse.Namespace) -> dict[str, str] | None:
     backup_path = Path(args.backup_reference)
     if backup_path.is_symlink() or not backup_path.is_file():
         raise RuntimeError(f"修复前备份不存在或不是普通文件：{backup_path}")
-    from scripts.validate_backup import validate as validate_backup
+    from validate_backup import validate as validate_backup
 
     reason = validate_backup(backup_path)
     if reason:
