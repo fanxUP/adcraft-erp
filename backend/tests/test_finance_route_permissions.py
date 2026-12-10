@@ -308,6 +308,61 @@ def test_project_cost_routes_require_expense_permissions(method, path, permissio
     assert _route_permission(payments.cost_router, method, path) == permission
 
 
+@pytest.mark.asyncio
+async def test_project_cost_documents_are_filtered_and_paginated_by_the_server():
+    document = SimpleNamespace(id=uuid4(), doc_type="order", created_at=None)
+    count_result = MagicMock()
+    count_result.scalar_one.return_value = 257
+    page_result = MagicMock()
+    page_result.scalars.return_value.all.return_value = [document]
+    db = MagicMock()
+    db.execute = AsyncMock(side_effect=[count_result, page_result])
+    current_user = SimpleNamespace(id=uuid4())
+
+    with (
+        patch(
+            "app.services.business_document_service.BusinessDocumentService._to_ref",
+            return_value={"id": str(document.id), "doc_type": "order"},
+        ) as to_ref,
+        patch(
+            "app.repositories.project_cost_repo.ProjectCostRepository.get_costs_summary",
+            new=AsyncMock(return_value={}),
+        ),
+    ):
+        result = await payments.list_cost_documents(
+            page=3,
+            page_size=20,
+            source="order",
+            keyword="needle",
+            status="confirmed",
+            db=db,
+            current_user=current_user,
+        )
+
+    assert result["data"] == {
+        "items": [{"id": str(document.id), "doc_type": "order", "created_at": None}],
+        "total": 257,
+        "page": 3,
+        "page_size": 20,
+    }
+    page_query = db.execute.await_args_list[1].args[0]
+    assert page_query._offset_clause.value == 40
+    assert page_query._limit_clause.value == 20
+    params = page_query.compile().params.values()
+    assert "order" in params
+    assert "confirmed" in params
+    assert "%needle%" in params
+    to_ref.assert_called_once_with(document, current_user)
+
+
+def test_project_cost_documents_require_expense_and_order_read_permissions():
+    assert _route_permission_tuple(
+        payments.cost_router,
+        "GET",
+        "/project-costs/documents",
+    ) == ("expense:read", "order:read")
+
+
 def test_project_cost_mutations_keep_operation_log_contract():
     handlers = (
         payments.create_project_cost,

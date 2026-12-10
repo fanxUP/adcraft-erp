@@ -1446,6 +1446,10 @@ async def test_historical_backfill_keeps_terminal_task_state_and_marks_links_ter
             new=AsyncMock(return_value=[]),
         ),
         patch("app.services.task_service.log_operation", new=AsyncMock()) as log_operation,
+        patch(
+            "app.services.task_service.reconcile_order_execution_stage",
+            new=AsyncMock(),
+        ) as reconcile_stage,
     ):
         await _link_historical_task_items(
             db,
@@ -1464,6 +1468,11 @@ async def test_historical_backfill_keeps_terminal_task_state_and_marks_links_ter
     assert task.progress_pct == 100
     assert task.completed_at == completed_at
     log_operation.assert_awaited_once()
+    reconcile_stage.assert_awaited_once_with(
+        db,
+        task.document_id,
+        UUID("11111111-1111-1111-1111-111111111111"),
+    )
 
 
 @pytest.mark.asyncio

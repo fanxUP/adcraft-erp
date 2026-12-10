@@ -711,6 +711,30 @@ async def test_update_task_recalculates_unpaid_amount(service):
 
 
 @pytest.mark.asyncio
+async def test_update_task_price_and_completion_keeps_remaining_balance_unsettled(service):
+    svc, _, tr, _ = service
+    task = make_mock_outsource_task(
+        status="in_progress",
+        quantity=10,
+        unit_price=50.0,
+        total_amount=500.0,
+        paid_amount=500.0,
+        unpaid_amount=0.0,
+    )
+    tr.get_by_id.return_value = task
+
+    result = await svc.update_task(
+        SAMPLE_ORDER_ID,
+        {"unit_price": 60.0, "status": "completed"},
+    )
+
+    assert result["status"] == "completed"
+    assert result["total_amount"] == 600.0
+    assert result["paid_amount"] == 500.0
+    assert result["unpaid_amount"] == 100.0
+
+
+@pytest.mark.asyncio
 async def test_update_task_rejects_total_below_paid_amount(service):
     svc, _, tr, _ = service
     task = make_mock_outsource_task(
