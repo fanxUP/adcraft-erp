@@ -8,7 +8,8 @@
     <el-card shadow="never" class="filter-card">
       <el-form inline>
         <el-form-item label="来源">
-          <el-select v-model="filterType" clearable placeholder="全部" style="width: 120px" @change="handleSearch">
+          <el-select v-model="filterType" clearable placeholder="全部" style="width: 120px" @change="handleSourceChange">
+            <el-option label="全部" value="all" />
             <el-option label="订单" value="order" />
             <el-option label="历史报价" value="quote" />
           </el-select>
@@ -34,6 +35,30 @@
       </el-form>
     </el-card>
 
+    <el-alert
+      v-if="listLoadError"
+      type="error"
+      :closable="false"
+      style="margin-top: 16px"
+      :title="listLoadError"
+    >
+      <template #default>
+        <el-button size="small" type="primary" @click="fetchData">重试加载</el-button>
+      </template>
+    </el-alert>
+
+    <el-alert
+      v-if="costSummaryStatus === 'error'"
+      type="error"
+      :closable="false"
+      style="margin-top: 16px"
+      title="订单实际成本汇总加载失败，金额未计入本页合计。"
+    >
+      <template #default>
+        <el-button size="small" type="primary" @click="fetchData">重试加载</el-button>
+      </template>
+    </el-alert>
+
     <!-- Unified table -->
     <el-table
       :data="combinedList"
@@ -51,7 +76,7 @@
         </template>
       </el-table-column>
       <el-table-column label="编号" width="180">
-        <template #default="{ row }">{{ row._type === 'order' ? row.order_no : row.quote_no }}</template>
+        <template #default="{ row }">{{ row.doc_no }}</template>
       </el-table-column>
       <el-table-column prop="project_name" label="项目名称" min-width="200" show-overflow-tooltip />
       <el-table-column label="客户" min-width="160" show-overflow-tooltip>
@@ -67,11 +92,14 @@
         </template>
       </el-table-column>
       <el-table-column label="订单收入 / 报价金额" width="160" align="right">
-        <template #default="{ row }">¥ {{ row.total_amount?.toFixed(2) }}</template>
+        <template #default="{ row }">{{ row.total_amount == null ? '-' : `¥ ${row.total_amount.toFixed(2)}` }}</template>
       </el-table-column>
       <el-table-column label="成本（订单实际 / 报价预计）" width="200" align="right">
         <template #default="{ row }">
-          <span :style="{ color: getRowProjectCost(row) > 0 ? 'var(--el-color-warning)' : '' }">
+          <span v-if="row._type === 'order' && costSummaryStatus !== 'loaded'">
+            {{ costSummaryStatus === 'error' ? '未加载' : '加载中…' }}
+          </span>
+          <span v-else :style="{ color: getRowProjectCost(row) > 0 ? 'var(--el-color-warning)' : '' }">
             ¥ {{ getRowProjectCost(row).toFixed(2) }}
           </span>
         </template>
@@ -103,9 +131,8 @@
 <script setup lang="ts">
 import { formatDate } from '@/utils/datetime'
 import { ref, computed, onActivated, onDeactivated, onMounted, onUnmounted } from 'vue'
-import { getOrders } from '@/api/orders'
-import { getProjectCostSummary, getQuotesForCost } from '@/api/payments'
-import type { OrderListResponse, QuoteCostResponse } from '@/types/api'
+import { getProjectCostDocuments, getProjectCostSummary } from '@/api/payments'
+import type { ProjectCostDocumentResponse } from '@/types/api'
 import { StatusTag } from '@/components/ui'
 import { getProjectCostPageRowAmount, sumCurrentPageProjectCosts } from '@/utils/projectCostPageSummary'
 
@@ -116,12 +143,12 @@ const statusFilter = ref('')
 const page = ref(1)
 const pageSize = ref(20)
 
-// Internal storage
-type CombinedRow =
-  | (OrderListResponse & { _type: 'order'; _sortKey: string })
-  | (QuoteCostResponse & { _type: 'quote'; _sortKey: string })
+type CombinedRow = ProjectCostDocumentResponse & { _type: 'order' | 'quote' }
 
 const allRows = ref<CombinedRow[]>([])
+const totalCount = ref(0)
+const costSummaryStatus = ref<'loading' | 'loaded' | 'error'>('loaded')
+const listLoadError = ref('')
 
 const REFRESH_INTERVAL_MS = 15000
 let refreshTimer: ReturnType<typeof setInterval> | null = null
@@ -130,53 +157,7 @@ let fetchRequestId = 0
 // Cost summary map for orders
 const costMap = ref<Record<string, number>>({})
 
-// Total count for pagination (client-side filtered)
-const totalCount = computed(() => {
-  let list = allRows.value
-  if (filterType.value) {
-    list = list.filter(r => r._type === filterType.value)
-  }
-  if (keyword.value) {
-    const kw = keyword.value.toLowerCase()
-    list = list.filter(r => {
-      const no = r._type === 'order' ? (r as unknown as Record<string, unknown>).order_no : (r as unknown as Record<string, unknown>).quote_no
-      return String(no || '').toLowerCase().includes(kw) || (r.project_name?.toLowerCase().includes(kw))
-    })
-  }
-  if (statusFilter.value) {
-    list = list.filter(r => r._type === 'order' && (r as unknown as Record<string, unknown>).status === statusFilter.value)
-  }
-  return list.length
-})
-
-// Client-side paginated & filtered view
-const combinedList = computed(() => {
-  let list = allRows.value
-
-  // Client-side type filter
-  if (filterType.value) {
-    list = list.filter(r => r._type === filterType.value)
-  }
-  // Keyword filter
-  if (keyword.value) {
-    const kw = keyword.value.toLowerCase()
-    list = list.filter(r => {
-      const no = r._type === 'order' ? (r as unknown as Record<string, unknown>).order_no : (r as unknown as Record<string, unknown>).quote_no
-      return String(no || '').toLowerCase().includes(kw) || (r.project_name?.toLowerCase().includes(kw))
-    })
-  }
-  // Status filter (only for orders)
-  if (statusFilter.value) {
-    list = list.filter(r => r._type === 'order' && (r as unknown as Record<string, unknown>).status === statusFilter.value)
-  }
-
-  // Sort by _sortKey (created_at) descending
-  const sorted = [...list].sort((a, b) => b._sortKey.localeCompare(a._sortKey))
-
-  // Paginate
-  const start = (page.value - 1) * pageSize.value
-  return sorted.slice(start, start + pageSize.value)
-})
+const combinedList = computed(() => allRows.value)
 
 const currentPageOrderCostTotal = computed(() =>
   sumCurrentPageProjectCosts(combinedList.value.filter(row => row._type === 'order'), costMap.value),
@@ -191,7 +172,10 @@ function summaryMethod({ columns }: { columns: SummaryColumn[] }) {
   return columns.map((column, index) => {
     if (index === 0) return `本页合计（${combinedList.value.length}条）`
     if (column.label === '成本（订单实际 / 报价预计）') {
-      return `实际 ¥ ${currentPageOrderCostTotal.value.toFixed(2)} / 预计 ¥ ${currentPageQuoteCostEstimate.value.toFixed(2)}`
+      const actual = costSummaryStatus.value === 'loaded'
+        ? `实际 ¥ ${currentPageOrderCostTotal.value.toFixed(2)}`
+        : `实际成本${costSummaryStatus.value === 'error' ? '未加载' : '加载中'}`
+      return `${actual} / 预计 ¥ ${currentPageQuoteCostEstimate.value.toFixed(2)}`
     }
     return ''
   })
@@ -204,44 +188,51 @@ function getRowProjectCost(row: CombinedRow) {
 async function fetchData() {
   const requestId = ++fetchRequestId
   loading.value = true
+  listLoadError.value = ''
+  costMap.value = {}
+  costSummaryStatus.value = 'loading'
   try {
-    const orderParams: Record<string, unknown> = { page: 1, page_size: 100 }
-    const quoteParams: Record<string, unknown> = { page: 1, page_size: 100 }
+    const data = await getProjectCostDocuments({
+      page: page.value,
+      page_size: pageSize.value,
+      source: filterType.value === 'order' || filterType.value === 'quote' ? filterType.value : 'all',
+      keyword: keyword.value.trim() || undefined,
+      status: filterType.value === 'quote' ? undefined : (statusFilter.value || undefined),
+    })
 
-    // Fetch both
-    const [orderData, quoteData] = await Promise.all([
-      getOrders(orderParams),
-      getQuotesForCost(quoteParams),
-    ])
-
-    // 搜索、分页和自动刷新可能同时发起请求，旧响应不能覆盖更新的数据。
     if (requestId !== fetchRequestId) return
+    const documents: ProjectCostDocumentResponse[] = data.items
+    allRows.value = documents.map(document => ({ ...document, _type: document.doc_type }))
+    totalCount.value = data.total
 
-    // Build order rows
-    const orders: CombinedRow[] = (orderData.items || []).map((o: OrderListResponse) => ({
-      ...o,
-      _type: 'order' as const,
-      _sortKey: o.created_at || '',
-    }))
-
-    // Build quote rows
-    const quotes: CombinedRow[] = (quoteData.items || []).map((q: QuoteCostResponse) => ({
-      ...q,
-      _type: 'quote' as const,
-      _sortKey: q.created_at || '',
-    }))
-
-    allRows.value = [...orders, ...quotes]
-
-    // Fetch cost summaries for orders
-    if (orders.length > 0) {
-      const ids = orders.map(o => o.id)
+    const orderIds = documents.filter(document => document.doc_type === 'order').map(order => order.id)
+    if (orderIds.length > 0) {
+      costSummaryStatus.value = 'loading'
       try {
-        const summary = await getProjectCostSummary(ids)
-        if (requestId === fetchRequestId) costMap.value = summary.costs
-      } catch { /* ignore */ }
+        const summary = await getProjectCostSummary(orderIds)
+        if (!summary.costs || typeof summary.costs !== 'object') {
+          throw new Error('项目成本汇总响应无效')
+        }
+        if (requestId === fetchRequestId) {
+          costMap.value = summary.costs
+          costSummaryStatus.value = 'loaded'
+        }
+      } catch {
+        if (requestId === fetchRequestId) {
+          costMap.value = {}
+          costSummaryStatus.value = 'error'
+        }
+      }
     } else {
+      costSummaryStatus.value = 'loaded'
+    }
+  } catch {
+    if (requestId === fetchRequestId) {
+      listLoadError.value = '项目成本列表加载失败，请重试。'
+      allRows.value = []
+      totalCount.value = 0
       costMap.value = {}
+      costSummaryStatus.value = 'loaded'
     }
   } finally {
     if (requestId === fetchRequestId) loading.value = false
@@ -251,6 +242,11 @@ async function fetchData() {
 function handleSearch() {
   page.value = 1
   fetchData()
+}
+
+function handleSourceChange() {
+  if (filterType.value === 'quote') statusFilter.value = ''
+  handleSearch()
 }
 
 function handleReset() {

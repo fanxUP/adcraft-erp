@@ -24,6 +24,7 @@ from app.core.permissions import (
     PERM_PAYMENT_READ,
     PERM_PAYMENT_VOID,
     PERM_REPORT_VIEW_FINANCIAL,
+    PERM_ORDER_READ,
     PERM_STATEMENT_CONFIRM,
     PERM_STATEMENT_CREATE,
     PERM_STATEMENT_READ,
@@ -928,6 +929,89 @@ async def list_quotes_for_cost(
         item["cost_amount"] = float(cost_map.get(str(d.id), 0))
         item["created_at"] = d.created_at.isoformat() if d.created_at else None
         items.append(item)
+    return success_paginated(items, total, page, page_size)
+
+
+@cost_router.get("/documents")
+async def list_cost_documents(
+    page: int = Query(1, ge=1),
+    page_size: int = Query(20, ge=1, le=200),
+    source: Literal["all", "order", "quote"] = "all",
+    keyword: str | None = None,
+    status: str | None = None,
+    db: AsyncSession = Depends(get_db),
+    current_user: User = Depends(require_all_permissions(PERM_EXPENSE_READ, PERM_ORDER_READ)),
+):
+    """Return a globally paginated order/quote list for the project-cost overview."""
+    from sqlalchemy import and_, func, or_, select
+
+    from app.models.business_document import BusinessDocument
+    from app.models.customer import Customer
+    from app.repositories.project_cost_repo import ProjectCostRepository
+    from app.services.business_document_service import BusinessDocumentService
+
+    query = (
+        select(BusinessDocument)
+        .outerjoin(Customer, BusinessDocument.customer_id == Customer.id)
+        .where(BusinessDocument.deleted_at.is_(None))
+    )
+    if source == "order":
+        query = query.where(BusinessDocument.doc_type == "order")
+    elif source == "quote":
+        query = query.where(
+            BusinessDocument.doc_type == "quote",
+            BusinessDocument.status.notin_(["converted", "cancelled"]),
+        )
+    else:
+        query = query.where(
+            or_(
+                BusinessDocument.doc_type == "order",
+                and_(
+                    BusinessDocument.doc_type == "quote",
+                    BusinessDocument.status.notin_(["converted", "cancelled"]),
+                ),
+            )
+        )
+
+    if status and source != "quote":
+        query = query.where(
+            BusinessDocument.doc_type == "order",
+            BusinessDocument.status == status,
+        )
+    if keyword and keyword.strip():
+        pattern = f"%{keyword.strip()}%"
+        query = query.where(
+            or_(
+                BusinessDocument.doc_no.ilike(pattern),
+                BusinessDocument.project_name.ilike(pattern),
+                BusinessDocument.customer_name.ilike(pattern),
+                Customer.name.ilike(pattern),
+            )
+        )
+
+    total = (
+        await db.execute(select(func.count()).select_from(query.order_by(None).subquery()))
+    ).scalar_one()
+    result = await db.execute(
+        query.order_by(BusinessDocument.created_at.desc(), BusinessDocument.id.desc())
+        .offset((page - 1) * page_size)
+        .limit(page_size)
+    )
+    documents = result.scalars().all()
+
+    quote_ids = [document.id for document in documents if document.doc_type == "quote"]
+    cost_map = await ProjectCostRepository(db).get_costs_summary(quote_ids) if quote_ids else {}
+    items = []
+    for document in documents:
+        item = BusinessDocumentService._to_ref(
+            document,
+            current_user if document.doc_type == "order" else None,
+        )
+        item["created_at"] = document.created_at.isoformat() if document.created_at else None
+        if document.doc_type == "quote":
+            item["cost_amount"] = float(cost_map.get(str(document.id), 0))
+        items.append(item)
+
     return success_paginated(items, total, page, page_size)
 
 

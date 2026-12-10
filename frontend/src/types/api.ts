@@ -1183,6 +1183,20 @@ export interface QuoteCostResponse {
   created_at?: string
 }
 
+export interface ProjectCostDocumentResponse {
+  id: string
+  doc_type: 'order' | 'quote'
+  doc_no: string
+  project_name: string
+  customer_name?: string | null
+  department?: string | null
+  status: string
+  status_view?: StatusView | null
+  total_amount?: number | null
+  cost_amount?: number | null
+  created_at?: string | null
+}
+
 export interface ProjectCostImportResponse {
   created: number
   errors: Array<{ row: number; error: string }>

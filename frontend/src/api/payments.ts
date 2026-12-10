@@ -461,6 +461,16 @@ export function getQuotesForCost(params?: { page?: number; page_size?: number; k
   return get<PaginatedData<QuoteCostResponse>>('/project-costs/quotes', { params })
 }
 
+export function getProjectCostDocuments(params?: {
+  page?: number
+  page_size?: number
+  source?: 'all' | 'order' | 'quote'
+  keyword?: string
+  status?: string
+}) {
+  return get<PaginatedData<import('@/types/api').ProjectCostDocumentResponse>>('/project-costs/documents', { params })
+}
+
 export function getCostDebts(params?: { page?: number; page_size?: number; keyword?: string; is_settled?: boolean }) {
   return get<PaginatedData<DebtResponse>>('/project-costs/debts/list', { params })
 }

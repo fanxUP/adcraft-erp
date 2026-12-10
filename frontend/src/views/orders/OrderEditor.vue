@@ -884,8 +884,24 @@ function addRecentUnit(unit: string) {
   recentUnits.value = [unit, ...recentUnits.value.filter(value => value !== unit)].slice(0, 3)
 }
 
-function isExistingCustomer(value: string) { return customerOptions.value.some(customer => customer.id === value) }
-async function loadCustomers() { customerOptions.value = (await getCustomers({ page_size: 100 })).items }
+function isExistingCustomer(value: string) {
+  return customerOptions.value.some(customer => customer.id === value) || value === order.value?.customer_id
+}
+async function includeLinkedCustomer(customerId?: string | null) {
+  if (!customerId || customerOptions.value.some(customer => customer.id === customerId)) return
+  try {
+    const customer = await getCustomer(customerId)
+    if (!customerOptions.value.some(option => option.id === customer.id)) {
+      customerOptions.value = [customer, ...customerOptions.value]
+    }
+  } catch {
+    // Keep the original linked ID recognizable even if its option cannot be loaded.
+  }
+}
+async function loadCustomers() {
+  customerOptions.value = (await getCustomers({ page_size: 100 })).items
+  await includeLinkedCustomer(order.value?.customer_id)
+}
 async function loadCustomerContacts(customerId: string) {
   if (!customerId || !isExistingCustomer(customerId)) { contactOptions.value = []; return }
   try { contactOptions.value = (await getCustomer(customerId)).contacts || [] } catch { contactOptions.value = [] }
@@ -1113,6 +1129,7 @@ async function fetchOrder() {
     const data = await getOrder(orderId.value)
     if (!data) throw new Error('订单不存在')
     order.value = data
+    await includeLinkedCustomer(data.customer_id)
     Object.assign(form, {
       discount_amount: data.discount_amount || 0,
       tax_rate: data.tax_rate || 0,

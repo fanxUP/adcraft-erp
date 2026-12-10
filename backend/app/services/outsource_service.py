@@ -1003,8 +1003,6 @@ class OutsourceService:
             )
             if data["status"] == "completed":
                 data["completed_at"] = datetime.now()
-                if Decimal(str(task.unpaid_amount or 0)) == 0:
-                    data["status"] = "settled"
         # Recalculate total if price or quantity changed
         if "unit_price" in data:
             price = self._to_money(data["unit_price"])
@@ -1014,12 +1012,14 @@ class OutsourceService:
             qty = self._to_decimal(data["quantity"])
             price = self._to_money(task.unit_price)
             data["total_amount"] = self._to_money(qty * price)
-        if "total_amount" in data:
-            total_amount = self._to_money(data["total_amount"])
-            if total_amount < paid_amount:
-                raise ValueError("任务总金额不能低于已付金额")
-            data["total_amount"] = total_amount
-            data["unpaid_amount"] = total_amount - paid_amount
+        total_amount = self._to_money(data.get("total_amount", task.total_amount))
+        if total_amount < paid_amount:
+            raise ValueError("任务总金额不能低于已付金额")
+        data["total_amount"] = total_amount
+        data["unpaid_amount"] = total_amount - paid_amount
+        effective_status = data.get("status", task.status)
+        if effective_status == "completed" and data["unpaid_amount"] == 0:
+            data["status"] = "settled"
         task = await self.task_repo.update(task, data)
         if item_link_changed:
             task.order_item = validated_item if candidate_item_id is not None else None
