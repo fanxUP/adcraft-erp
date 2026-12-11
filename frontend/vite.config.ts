@@ -21,7 +21,7 @@ function versionPlugin(): import('vite').Plugin {
       const ts = Date.now()
       const hash = ts.toString(36)
       const content = JSON.stringify({ version: hash, builtAt: new Date().toISOString() }, null, 2)
-      const outDir = resolve(__dirname, 'dist')
+      const outDir = resolve(import.meta.dirname, 'dist')
       writeFileSync(resolve(outDir, 'version.json'), content, 'utf-8')
       console.log(`[version-plugin] version.json written: ${hash}`)
     },
@@ -47,7 +47,7 @@ export default defineConfig(({ mode }) => ({
   },
   resolve: {
     alias: {
-      '@': resolve(__dirname, 'src'),
+      '@': resolve(import.meta.dirname, 'src'),
     },
   },
   server: {
