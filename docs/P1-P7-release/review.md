@@ -20,7 +20,7 @@
 
 ## 接口、迁移及安全
 
-本次候选包含 36 个新增 HTTP 路由、78 个新文件、9 个服务模块和 7 个顺序迁移。路由数仍在 40 个上限内；78 个新文件和 9 个服务模块超过原 60、8 个上限，因此将本地工作预算分别调整到 80 和 9。文件范围包含阶段记录、回归用例和发布材料。依赖预算未变，前端 `package.json`、锁文件和 Python requirements 均无依赖变化。
+本次候选包含 36 个新增 HTTP 路由、78 个新文件、9 个服务模块和 7 个顺序迁移。路由数仍在 40 个上限内；78 个新文件和 9 个服务模块超过原 60、8 个上限，因此将本地工作预算分别调整到 80 和 9。文件范围包含阶段记录、回归用例和发布材料。P1–P7 功能开发阶段没有调整依赖；RC1 远端 CI 安全审计发现既有前端构建依赖的公告后，RC2 对 Vite 和 semver 做了定点升级，没有增加依赖。见[CI 安全整改记录](ci-security-followup-2026-12-18.md)。
 
 迁移链为 `employee_comment_01 → vehicle_people_01 → vehicle_finance_01 → vehicle_links_01 → salary_accounting_01 → p6_business_sources_01 → salary_operation_rules_01 → aerial_receipt_refunds_01`。Alembic 单 head。除两条财务分类配置 UPDATE 外，未发现 P1–P7 迁移脚本对业务历史数据作回填。外键、检查约束、唯一约束、幂等索引和含业务数据时的降级保护均在测试副本验证。
 
@@ -44,3 +44,9 @@
 - `vehicle_report_repo.py` 既存 `datetime.utcnow()` 触发 Python 弃用警告。
 - 正式环境的分类 ID、权限种子更新、管理员凭据、磁盘空间、锁等待与可用恢复时间必须在发布窗口按清单复核。
 - `finance_category_025` 未出现在本份脱敏副本中，不能仅凭副本判断正式库的分类配置。
+
+## RC2 补充审查
+
+- RC1 推送后的 GitHub CI 中，后端测试和基础设施检查通过；前端构建、类型检查、337 项测试、lint 均通过，依赖审计因 Vite 与 semver 公告失败。
+- RC2 将 Vite 范围收敛为 `~8.3.7`，锁文件解析为 Vite 8.3.7、Rolldown 1.2.19、semver 7.8.6，并更新相应传递/可选平台包；没有新增直接依赖或改动运行时依赖。
+- 本地按锁文件执行 `npm ci` 后，官方 npm registry 审计显示 0 个漏洞；AI 页面契约、生产构建与 bundle 大小检查、前端 337 项测试和 ESLint 均通过。RC2 远端 CI 状态以本次推送后的 workflow 结果为准。
