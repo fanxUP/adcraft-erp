@@ -7,6 +7,8 @@ from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 
+import app.main  # noqa: F401 - register ORM relationship targets
+
 from app.services.aerial_service import AerialService
 from tests.conftest import SAMPLE_USER_ID
 
@@ -66,8 +68,8 @@ def make_mock_ledger(**kwargs):
     l.id = kwargs.get("id", SAMPLE_LEDGER_ID)
     l.ledger_no = kwargs.get("ledger_no", "GT-20260723-001")
     l.work_date = kwargs.get("work_date", datetime(2026, 7, 23))
-    l.aerial_vehicle_id = kwargs.get("aerial_vehicle_id", SAMPLE_VEHICLE_ID)
-    l.personnel_id = kwargs.get("personnel_id", SAMPLE_PERSONNEL_ID)
+    l.aerial_vehicle_id = kwargs.get("aerial_vehicle_id", uuid.UUID(SAMPLE_VEHICLE_ID))
+    l.personnel_id = kwargs.get("personnel_id", uuid.UUID(SAMPLE_PERSONNEL_ID))
     l.work_location = kwargs.get("work_location", "北京朝阳")
     l.customer_name = kwargs.get("customer_name", "测试客户")
     l.work_content = kwargs.get("work_content", "外墙清洗")
@@ -89,8 +91,14 @@ def make_mock_ledger(**kwargs):
     l.personnel.name = "张师傅"
     l.personnel.phone = "13800138000"
     l.expenses = []
+    l.wages = []
+    l.vehicle_costs = []
+    l.settlements = []
+    l.reimbursement_amount = l.personnel_wage_amount = l.vehicle_direct_cost = 0
+    l.discount_amount = l.gross_profit = l.estimated_profit = 0
     l.safety_checks = []
     l.attachments = []
+    l.participants = []
     return l
 
 
@@ -138,6 +146,7 @@ def make_mock_wage(**kwargs):
     # Relationships
     w.personnel = MagicMock()
     w.personnel.name = "张师傅"
+    w.personnel.employee_id = kwargs.get("employee_id", None)
     return w
 
 
@@ -242,6 +251,8 @@ def service(mock_repo):
     with patch("app.services.aerial_service.AerialRepository") as MockRepoClass:
         MockRepoClass.return_value = mock_repo
         db = AsyncMock()
+        db.add_all = MagicMock()
+        db.execute.return_value.first = lambda: (None, "active")
         user = make_mock_user()
         svc = AerialService(db, user, "127.0.0.1")
         svc.repo = mock_repo
@@ -357,7 +368,7 @@ async def test_get_personnel_not_found(service, mock_repo):
 async def test_create_personnel(service, mock_repo):
     d = make_mock_personnel()
     mock_repo.create_personnel.return_value = d
-    result = await service.create_personnel({"name": "张师傅"})
+    result = await service.create_personnel({"name": "张师傅", "is_external": True})
     assert result["name"] == "张师傅"
 
 
@@ -386,7 +397,7 @@ async def test_update_personnel(service, mock_repo):
 async def test_create_personnel_with_gender_ethnicity(service, mock_repo):
     d = make_mock_personnel(gender="male", ethnicity="汉族")
     mock_repo.create_personnel.return_value = d
-    result = await service.create_personnel({"name": "张师傅", "gender": "male", "ethnicity": "汉族"})
+    result = await service.create_personnel({"name": "张师傅", "is_external": True, "gender": "male", "ethnicity": "汉族"})
     assert result["gender"] == "male"
     assert result["ethnicity"] == "汉族"
     args, _ = mock_repo.create_personnel.call_args
@@ -466,6 +477,7 @@ async def test_get_ledger_not_found(service, mock_repo):
 async def test_create_ledger(service, mock_repo):
     l = make_mock_ledger()
     mock_repo.create_ledger.return_value = l
+    mock_repo.get_personnel.return_value = make_mock_personnel()
     result = await service.create_ledger({
         "aerial_vehicle_id": SAMPLE_VEHICLE_ID,
         "personnel_id": SAMPLE_PERSONNEL_ID,
@@ -668,9 +680,12 @@ async def test_delete_settlement_clears_to_unpaid(service, mock_repo):
     s = MagicMock()
     s.id = "99999999-9999-9999-9999-999999999999"
     s.ledger_id = uuid.UUID(SAMPLE_LEDGER_ID)
+    s.is_voided = False
     mock_repo.get_settlement.return_value = s
     l = make_mock_ledger(receivable_amount=1000.0, received_amount=400.0, final_amount=1000.0)
     mock_repo.get_ledger.return_value = l
+    s.amount = 400
+    l.settlements = [s]
     mock_repo.sum_settlements.return_value = 0.0
     mock_repo.last_settlement.return_value = None
     mock_repo.update_ledger.side_effect = _apply_updates
@@ -691,9 +706,13 @@ async def test_delete_settlement_keeps_remaining_partial(service, mock_repo):
     s = MagicMock()
     s.id = "99999999-9999-9999-9999-999999999999"
     s.ledger_id = uuid.UUID(SAMPLE_LEDGER_ID)
+    s.is_voided = False
     mock_repo.get_settlement.return_value = s
     l = make_mock_ledger(receivable_amount=1000.0, received_amount=1000.0, final_amount=1000.0)
     mock_repo.get_ledger.return_value = l
+    s.amount = 400
+    remaining_settlement = MagicMock(amount=600, is_voided=False)
+    l.settlements = [s, remaining_settlement]
     mock_repo.sum_settlements.return_value = 600.0
     last = MagicMock()
     last.payment_method = "cash"
@@ -767,7 +786,12 @@ async def test_create_expense(service, mock_repo):
 
 @pytest.mark.asyncio
 async def test_reimburse_expense(service, mock_repo):
-    e = make_mock_expense(reimbursement_status="pending_reimbursement")
+    service.db.scalar.return_value = None
+    e = make_mock_expense(reimbursement_status="pending_reimbursement", review_status="approved")
+    ledger = make_mock_ledger()
+    ledger.expenses = [e]
+    ledger.reimbursement_amount = e.amount
+    mock_repo.get_ledger.return_value = ledger
     mock_repo.get_expense.return_value = e
 
     async def update_side_effect(obj, data):
@@ -817,6 +841,17 @@ async def test_pay_wage(service, mock_repo):
     mock_repo.update_wage.side_effect = update_side_effect
     result = await service.pay_wage(SAMPLE_WAGE_ID, "已发放")
     assert result["payment_status"] == "paid"
+
+
+@pytest.mark.asyncio
+async def test_pay_wage_rejects_internal_personnel(service, mock_repo):
+    w = make_mock_wage(employee_id="aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa")
+    mock_repo.get_wage.return_value = w
+
+    with pytest.raises(ValueError, match="已纳入人事工资"):
+        await service.pay_wage(SAMPLE_WAGE_ID, "")
+
+    mock_repo.update_wage.assert_not_awaited()
 
 
 # ── Cost tests ──────────────────────────────────────────────────────────────

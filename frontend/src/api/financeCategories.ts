@@ -5,6 +5,8 @@ export interface FinanceCategoryOption {
   name: string
   code: string
   sort_order: number
+  vehicle_scope?: string
+  vehicle_required?: boolean
 }
 
 export function getFinanceCategories() {

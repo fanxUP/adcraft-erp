@@ -3,7 +3,7 @@
     <template #header><PageHeader title="每日出车台账" description="记录高空车作业、收款状态和结算明细。">
       <template #actions>
         <el-button @click="handleExport" :disabled="!filters.dateRange?.length">导出 Excel</el-button>
-        <el-button @click="handleCreate" type="primary">新增台账</el-button>
+        <el-button v-if="auth.can('aerial:create')" @click="handleCreate" type="primary">新增台账</el-button>
       </template>
     </PageHeader></template>
 
@@ -71,12 +71,13 @@
       <el-table-column prop="name" label="驾驶员" width="110" show-overflow-tooltip sortable="custom" />
       <el-table-column prop="customer_name" label="客户名称" width="150" show-overflow-tooltip sortable="custom" />
       <el-table-column prop="contact_phone" label="联系电话" width="116" show-overflow-tooltip sortable="custom" />
-      <el-table-column label="操作" width="200" align="center" fixed="right">
+      <el-table-column label="操作" width="270" align="center" fixed="right">
         <template #default="{ row }">
+          <el-button v-if="canMatchAerialReceipt" link type="warning" size="small" @click="openReceiptMatch(row)">关联收入</el-button>
           <el-button link type="success" size="small" @click="handleSettle(row)">结算</el-button>
           <el-button link type="primary" size="small" @click="handleDetail(row)">详情</el-button>
-          <el-button link type="primary" size="small" @click="handleEdit(row)">编辑</el-button>
-          <el-button link type="danger" size="small" @click="handleDelete(row)">删除</el-button>
+          <el-button v-if="auth.can('aerial:update')" link type="primary" size="small" @click="handleEdit(row)">编辑</el-button>
+          <el-button v-if="auth.can('aerial:delete')" link type="danger" size="small" @click="handleDelete(row)">删除</el-button>
         </template>
       </el-table-column>
     </el-table>
@@ -122,6 +123,37 @@
             </el-form-item>
           </el-col>
         </el-row>
+        <el-form-item label="规范参与人">
+          <div class="participant-editor">
+            <div class="participant-controls">
+              <el-select v-model="participantDraft.personnel_id" placeholder="选择人员" filterable style="width: 220px">
+                <el-option v-for="person in personnelOptions" :key="person.id" :label="person.name" :value="person.id" />
+              </el-select>
+              <el-select v-model="participantDraft.role" style="width: 130px">
+                <el-option label="司机" value="driver" /><el-option label="辅助" value="assistant" /><el-option label="技术员" value="technician" />
+              </el-select>
+              <el-button @click="addParticipant">添加人员</el-button>
+            </div>
+            <el-table v-if="form.participants.length" :data="form.participants" size="small" border>
+              <el-table-column label="人员" min-width="120">
+                <template #default="{ row }">{{ personnelOptions.find(person => person.id === row.personnel_id)?.name || row.name || '人员已停用' }}</template>
+              </el-table-column>
+              <el-table-column label="角色" width="100">
+                <template #default="{ row }">{{ participantRoleLabel(row.role) }}</template>
+              </el-table-column>
+              <el-table-column label="开始时间" min-width="190">
+                <template #default="{ row }"><el-date-picker v-model="row.work_start_time" type="datetime" value-format="YYYY-MM-DDTHH:mm:ss" placeholder="可选" /></template>
+              </el-table-column>
+              <el-table-column label="结束时间" min-width="190">
+                <template #default="{ row }"><el-date-picker v-model="row.work_end_time" type="datetime" value-format="YYYY-MM-DDTHH:mm:ss" placeholder="可选" /></template>
+              </el-table-column>
+              <el-table-column label="操作" width="75">
+                <template #default="{ $index }"><el-button text type="danger" @click="removeParticipant($index)">移除</el-button></template>
+              </el-table-column>
+            </el-table>
+            <small class="participant-hint">上方“人员”作为主操作员；这里记录其他参与人。时段是外勤依据，不会自动算工资、加班或提成。</small>
+          </div>
+        </el-form-item>
 
         <el-divider content-position="left">客户与作业</el-divider>
         <el-row :gutter="16">
@@ -206,6 +238,12 @@
             <el-descriptions-item label="车牌号">{{ detailData.plate_number }}</el-descriptions-item>
             <el-descriptions-item label="人员">{{ detailData.name }}</el-descriptions-item>
             <el-descriptions-item label="随车人员">{{ detailData.assistant_names || '-' }}</el-descriptions-item>
+            <el-descriptions-item label="规范参与人" :span="2">
+              <span v-if="!detailData.participants?.length">—</span>
+              <span v-for="(person, index) in detailData.participants || []" :key="person.id || person.personnel_id">
+                {{ person.name || '人员' }}（{{ participantRoleLabel(person.role) }}）{{ index < (detailData.participants?.length || 0) - 1 ? '；' : '' }}
+              </span>
+            </el-descriptions-item>
             <el-descriptions-item label="客户">{{ detailData.customer_name || '-' }}</el-descriptions-item>
             <el-descriptions-item label="联系人">{{ detailData.contact_name || '-' }}</el-descriptions-item>
             <el-descriptions-item label="作业地点" :span="2">{{ detailData.work_location }}</el-descriptions-item>
@@ -238,6 +276,12 @@
             </el-descriptions-item>
             <el-descriptions-item label="预计利润">¥{{ detailData.estimated_profit }}</el-descriptions-item>
           </el-descriptions>
+          <p>毛利润按实收、预计利润按最终金额，分别扣除工资、登记垫付和直接车费。</p>
+          <p v-if="detailData.stored_gross_profit !== detailData.gross_profit || detailData.stored_estimated_profit !== detailData.estimated_profit">
+            原记录毛利 ¥{{ detailData.stored_gross_profit }}，预计利润 ¥{{ detailData.stored_estimated_profit }}。以上展示公式计算值。
+          </p>
+          <el-alert v-for="d in detailData.detail_differences" :key="d.field" type="warning" :closable="false"
+            :title="d.label + '登记 ¥' + d.stored + '，明细 ' + d.count + ' 条合计 ¥' + d.detail + '，请核对'" />
         </el-tab-pane>
       </el-tabs>
     </el-dialog>
@@ -255,7 +299,7 @@
             <span :style="{ color: settleData.unpaid_amount > 0 ? 'var(--el-color-danger)' : '' }">¥{{ settleData.unpaid_amount }}</span>
           </el-descriptions-item>
         </el-descriptions>
-        <el-alert v-if="settleReadonly" type="info" :closable="false" title="该台账已结清/无需结算，仅可查看结算记录" style="margin-bottom: 12px" />
+        <el-alert v-if="settleReadonly" type="info" :closable="false" title="当前仅可查看结算记录" style="margin-bottom: 12px" />
         <el-form v-if="!settleReadonly" :model="settleForm" label-width="100px">
           <el-form-item label="本次收款金额" required>
             <el-input-number v-model="settleForm.amount" :min="0.01" :max="settleData.unpaid_amount || 0" :precision="2" style="width: 100%" />
@@ -291,6 +335,17 @@
           <el-table-column label="收款方式" width="110">
             <template #default="{ row }">{{ paymentMethodLabel(row.payment_method) }}</template>
           </el-table-column>
+          <el-table-column label="银行关联" min-width="200">
+            <template #default="{ row }">
+              <el-tag v-if="row.is_voided" type="info" size="small">结算已冲回</el-tag>
+              <div v-for="match in row.receipt_matches || []" :key="match.id" class="receipt-match-row">
+                <span>{{ match.status === 'active' ? '有效匹配' : '已撤销' }} · 匹配 ¥{{ fmtMoney(match.amount) }} · 已退 ¥{{ fmtMoney(match.refunded_amount || 0) }} · 净额 ¥{{ fmtMoney(match.net_amount ?? match.amount) }}</span>
+                <el-button v-if="match.status === 'active' && Number(match.net_amount ?? match.amount) > 0 && canCreateAerialReceipt" link type="warning" size="small" @click="openReceiptRefund(match)">登记退款</el-button>
+                <el-button v-if="match.status === 'active' && !Number(match.refunded_amount || 0) && canMatchAerialReceipt" link type="danger" size="small" @click="handleReverseReceiptMatch(match)">撤销匹配</el-button>
+              </div>
+              <span v-if="auth.can('aerial:finance') && !row.is_voided && !row.receipt_matches?.length">—</span>
+            </template>
+          </el-table-column>
           <el-table-column label="收款人" width="100">
             <template #default="{ row }">{{ row.payee_name || '-' }}</template>
           </el-table-column>
@@ -299,7 +354,7 @@
           </el-table-column>
           <el-table-column label="操作" width="70" align="center">
             <template #default="{ row }">
-              <el-button link type="danger" size="small" @click="handleDeleteSettlement(row)">删除</el-button>
+              <el-button v-if="auth.can('aerial:finance') && !row.is_voided && !row.receipt_matches?.length" link type="danger" size="small" @click="handleDeleteSettlement(row)">删除</el-button>
             </template>
           </el-table-column>
         </el-table>
@@ -309,6 +364,17 @@
         <el-button v-if="!settleReadonly" @click="handleSettleSubmit" :loading="settling" type="primary">确认结算</el-button>
       </template>
     </el-dialog>
+    <AerialReceiptMatchDialog
+      v-model="receiptMatchVisible"
+      :ledger-id="receiptMatchLedgerId"
+      :allow-register-new="canCreateAerialReceipt"
+      @completed="fetchData"
+    />
+    <AerialReceiptRefundDialog
+      v-model="receiptRefundVisible"
+      :match="receiptRefundMatch"
+      @completed="handleReceiptRefundCompleted"
+    />
   </AppPage>
 </template>
 
@@ -321,16 +387,21 @@ import 'element-plus/es/components/tag/style/css'
 import {
   getAerialLedgers, getAerialLedger, createAerialLedger, updateAerialLedger,
   settleAerialLedger, getAerialLedgerSettlements, deleteAerialLedgerSettlement,
-  deleteAerialLedger, getAerialVehicles, getAerialPersonnel,
+  deleteAerialLedger, getAerialVehicles, getAerialPersonnel, reverseAerialReceiptMatch,
   getAerialLedgerLocations, exportAerialLedgers,
   type AerialLedger,
   type AerialLedgerSummary,
   type AerialSettlement,
+  type AerialSettlementReceiptMatch,
+  type AerialLedgerParticipant,
   type AerialPersonnel,
   type AerialQueryParams,
   type AerialVehicle,
 } from '@/api/aerial'
 import { getErrorMessage } from '@/utils/error'
+import { useAuthStore } from '@/stores/auth'
+import AerialReceiptMatchDialog from '@/components/aerial/AerialReceiptMatchDialog.vue'
+import AerialReceiptRefundDialog from '@/components/aerial/AerialReceiptRefundDialog.vue'
 import { AppPage, DataTableShell, PageHeader, StatePanel } from '@/components/ui'
 
 const loading = ref(false)
@@ -362,6 +433,28 @@ const personnelOptions = ref<AerialPersonnel[]>([])
 const locationOptions = ref<string[]>([])
 const loadError = ref('')
 const tableState = computed(() => loading.value ? 'loading' : loadError.value ? 'error' : list.value.length ? 'ready' : 'empty')
+const auth = useAuthStore()
+const canMatchAerialReceipt = computed(() => auth.canAll(['aerial:finance', 'company_account:ledger_read']))
+const canCreateAerialReceipt = computed(() => auth.canAll(['aerial:finance', 'company_account:ledger_read', 'company_account:ledger_create']))
+const receiptMatchVisible = ref(false)
+const receiptMatchLedgerId = ref<string | null>(null)
+const receiptRefundVisible = ref(false)
+const receiptRefundMatch = ref<AerialSettlementReceiptMatch | null>(null)
+
+function openReceiptMatch(row: AerialLedger) {
+  receiptMatchLedgerId.value = row.id
+  receiptMatchVisible.value = true
+}
+
+function openReceiptRefund(match: AerialSettlementReceiptMatch) {
+  receiptRefundMatch.value = match
+  receiptRefundVisible.value = true
+}
+
+async function handleReceiptRefundCompleted() {
+  await fetchData()
+  if (settleData.value) await refreshSettleDialog(settleData.value.id)
+}
 
 const filters = reactive({
   dateRange: [] as string[],
@@ -378,6 +471,7 @@ const form = reactive({
   work_date: '',
   aerial_vehicle_id: '',
   personnel_id: '',
+  participants: [] as AerialLedgerParticipant[],
   assistant_names: '',
   customer_name: '',
   contact_name: '',
@@ -396,6 +490,24 @@ const form = reactive({
   personnel_wage_amount: 0,
   remark: '',
 })
+const participantDraft = reactive({ personnel_id: '', role: 'assistant' as AerialLedgerParticipant['role'] })
+const participantRoles: Record<string, string> = { operator: '操作员', driver: '司机', assistant: '辅助', technician: '技术员' }
+const participantRoleLabel = (role: string) => participantRoles[role] || role
+
+function addParticipant() {
+  const personId = participantDraft.personnel_id
+  if (!personId) return ElMessage.warning('请选择参与人员')
+  if (personId === form.personnel_id) return ElMessage.warning('主操作员已在人员栏登记')
+  if (form.participants.some(person => person.personnel_id === personId && person.role === participantDraft.role)) {
+    return ElMessage.warning('该人员角色已登记')
+  }
+  form.participants.push({ personnel_id: personId, role: participantDraft.role, work_start_time: null, work_end_time: null })
+  participantDraft.personnel_id = ''
+}
+
+function removeParticipant(index: number) {
+  form.participants.splice(index, 1)
+}
 
 async function fetchData() {
   loading.value = true
@@ -454,7 +566,7 @@ function handleSortChange({ prop, order }: { prop: string; order: 'ascending' | 
 function handleCreate() {
   editingId.value = null
   Object.assign(form, {
-    work_date: '', aerial_vehicle_id: '', personnel_id: '', assistant_names: '',
+    work_date: '', aerial_vehicle_id: '', personnel_id: '', participants: [], assistant_names: '',
     customer_name: '', contact_name: '', contact_phone: '', related_order_no: '',
     work_location: '', work_type: '', work_content: '', billing_method: 'trip',
     unit_price: 0, quantity: 1, receivable_amount: 0, discount_amount: 0,
@@ -467,6 +579,10 @@ function handleEdit(row: AerialLedger) {
   editingId.value = row.id
   Object.assign(form, {
     work_date: row.work_date, aerial_vehicle_id: row.aerial_vehicle_id, personnel_id: row.personnel_id,
+    participants: (row.participants || []).filter(person => person.personnel_id !== row.personnel_id).map(person => ({
+      personnel_id: person.personnel_id, role: person.role, work_start_time: person.work_start_time || null,
+      work_end_time: person.work_end_time || null, allowance_basis: person.allowance_basis,
+    })),
     assistant_names: row.assistant_names, customer_name: row.customer_name,
     contact_name: row.contact_name, contact_phone: row.contact_phone,
     related_order_no: row.related_order_no, work_location: row.work_location,
@@ -513,7 +629,7 @@ async function handleDetail(row: AerialLedger) {
 }
 
 function canSettle(row: AerialLedger) {
-  return !['paid', 'free', 'included_in_order'].includes(row.payment_status)
+  return auth.can('aerial:finance') && !['paid', 'free', 'included_in_order'].includes(row.payment_status)
 }
 
 function paymentMethodLabel(method?: string) {
@@ -603,7 +719,26 @@ async function handleDeleteSettlement(row: AerialSettlement) {
     ElMessage.success('删除成功')
     await refreshSettleDialog(settleData.value.id)
     fetchData()
-  } catch {}
+  } catch (error) {
+    if (error !== 'cancel' && error !== 'close') ElMessage.error(getErrorMessage(error))
+  }
+}
+
+async function handleReverseReceiptMatch(match: AerialSettlementReceiptMatch) {
+  if (!settleData.value) return
+  try {
+    const { value } = await ElMessageBox.prompt(
+      '撤销只解除银行流水与作业结算的关系；银行流水保留。由该流水新建的结算会标记冲回。',
+      '撤销收款匹配',
+      { inputType: 'textarea', inputPlaceholder: '填写撤销原因', inputValidator: value => Boolean(value?.trim()) || '请填写撤销原因' },
+    )
+    await reverseAerialReceiptMatch(match.id, value)
+    ElMessage.success('匹配已撤销，原银行流水保留')
+    await refreshSettleDialog(settleData.value.id)
+    fetchData()
+  } catch (error) {
+    if (error !== 'cancel' && error !== 'close') ElMessage.error(getErrorMessage(error, '撤销失败'))
+  }
 }
 
 async function handleDelete(row: AerialLedger) {
@@ -612,7 +747,9 @@ async function handleDelete(row: AerialLedger) {
     await deleteAerialLedger(row.id)
     ElMessage.success('删除成功')
     fetchData()
-  } catch {}
+  } catch (error) {
+    if (error !== 'cancel' && error !== 'close') ElMessage.error(getErrorMessage(error))
+  }
 }
 
 async function handleExport() {
@@ -686,4 +823,8 @@ onMounted(() => {
 .el-table :deep(th.el-table__cell .cell) { white-space: nowrap; }
 /* 操作列 4 个 link 按钮收窄间距，保持单行不换行 */
 .el-table :deep(td .el-button + .el-button) { margin-left: 6px; }
+.participant-editor { width:100%; display:flex; flex-direction:column; gap:8px; }
+.participant-controls { display:flex; gap:8px; align-items:center; flex-wrap:wrap; }
+.participant-hint { color:var(--ad-text-secondary); line-height:1.5; }
+.receipt-match-row { display:flex; align-items:center; justify-content:space-between; gap:8px; flex-wrap:wrap; }
 </style>

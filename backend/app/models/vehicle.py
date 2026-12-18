@@ -4,10 +4,11 @@ from datetime import datetime
 from typing import Optional
 
 from sqlalchemy import (
-    Boolean, DateTime, Integer, Numeric, String, Text, ForeignKey, Index, func,
+    Boolean, DateTime, Integer, Numeric, String, Text, ForeignKey, Index, func, text, select,
 )
 from sqlalchemy.dialects.postgresql import UUID, JSONB
-from sqlalchemy.orm import Mapped, mapped_column, relationship
+from sqlalchemy.orm import Mapped, mapped_column, relationship, column_property
+from app.models.employee import Employee
 
 from app.models.base import Base, TimestampMixin, SoftDeleteMixin
 
@@ -51,6 +52,12 @@ class Vehicle(Base, TimestampMixin, SoftDeleteMixin):
 
 class VehicleDriver(Base, TimestampMixin, SoftDeleteMixin):
     __tablename__ = "vehicle_drivers"
+    hr_employee_id: Mapped[uuid.UUID | None] = mapped_column(ForeignKey("employees.id"))
+    hr_employee_name = column_property(
+        select(Employee.name).where(Employee.id == hr_employee_id).correlate_except(Employee).scalar_subquery()
+    )
+    __table_args__ = (Index("uq_vehicle_drivers_staff", "hr_employee_id", unique=True, postgresql_where=text("deleted_at IS NULL")),)
+
 
     id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), primary_key=True, default=uuid.uuid4)
     employee_id: Mapped[uuid.UUID | None] = mapped_column(UUID(as_uuid=True), ForeignKey("users.id"), nullable=True, comment="绑定员工")

@@ -4,9 +4,13 @@
       <h2><el-icon><Document /></el-icon> 工资报表</h2>
       <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap">
         <el-date-picker v-model="curMonth" type="month" value-format="YYYY-MM" placeholder="选择月份" style="width:160px" @change="fetchData" />
+        <el-radio-group v-model="reportMode" @change="fetchData">
+          <el-radio-button label="cost">工资成本月</el-radio-button>
+          <el-radio-button label="payment">实际付款月</el-radio-button>
+        </el-radio-group>
         <el-button @click="fetchData" type="primary">刷新</el-button>
         <el-button @click="handlePrint" type="primary"><el-icon><Printer /></el-icon> 打印</el-button>
-        <el-button plain @click="handlePrintAll" type="primary"><el-icon><Printer /></el-icon> 打印工资条</el-button>
+        <el-button v-if="reportMode === 'cost'" plain @click="handlePrintAll" type="primary"><el-icon><Printer /></el-icon> 打印工资条</el-button>
       </div>
     </div>
 
@@ -14,7 +18,7 @@
     <div class="report-sheet">
       <div class="report-title">{{ title }}</div>
       <div class="report-scroll" v-loading="loading">
-        <table class="rep-sheet" v-if="rows.length">
+          <table class="rep-sheet" v-if="reportMode === 'cost' && rows.length">
           <thead>
             <tr v-for="(hrow, ri) in headerRows" :key="ri">
               <th v-for="(h, hi) in hrow" :key="ri + '-' + hi"
@@ -49,9 +53,25 @@
             </tr>
           </tfoot>
         </table>
-        <el-empty v-else description="该月暂无工资记录，请先在「工资管理」计算生成" />
+        <table class="rep-sheet" v-else-if="reportMode === 'payment' && paymentRows.length">
+          <thead><tr>
+            <th>付款日期</th><th>员工</th><th>成本所属月</th><th>付款方式</th><th>付款金额</th>
+          </tr></thead>
+          <tbody>
+            <tr v-for="row in paymentRows" :key="row.id">
+              <td class="c-center">{{ row.payment_date }}</td>
+              <td class="c-name">{{ row.employee_name }}</td>
+              <td class="c-center">{{ row.cost_month }}</td>
+              <td class="c-center">{{ row.payment_kind }}</td>
+              <td class="c-num">¥{{ row.payment_amount.toFixed(2) }}</td>
+            </tr>
+          </tbody>
+          <tfoot><tr class="rep-total"><td colspan="4" class="c-total-label">当月实际付款</td><td class="c-num">¥{{ paymentTotal.toFixed(2) }}</td></tr></tfoot>
+        </table>
+        <el-empty v-else :description="reportMode === 'cost' ? '该工资所属月暂无记录，请先在「工资管理」核算生成' : '所选月份没有已登记或已认领的工资付款'" />
       </div>
     </div>
+    <PersonnelActivityPanel v-if="auth.can('salary:read')" style="margin-top:16px" />
 
     <el-dialog v-model="payslipDialog" :title="dialogTitle" width="780px" top="4vh" @closed="payslipRow = null" :close-on-click-modal="false">
       <iframe ref="payslipFrame" class="payslip-frame" :srcdoc="payslipDoc"></iframe>
@@ -67,18 +87,24 @@
 import { useDepartments } from '@/composables/useDepartments'
 useDepartments()
 import HrSectionNav from '@/components/hr/HrSectionNav.vue'
+import PersonnelActivityPanel from '@/components/finance/PersonnelActivityPanel.vue'
+import { useAuthStore } from '@/stores/auth'
+const auth = useAuthStore()
 
 import { Document, Printer } from '@element-plus/icons-vue'
 import { ref, computed, onMounted } from "vue"
-import { getSalaryGrid, type SalaryItem, type SalaryGridRow } from "@/api/salaries"
+import { getSalaryGrid, getSalaryPaymentMonthReport, type SalaryItem, type SalaryGridRow, type SalaryPaymentMonthRow } from "@/api/salaries"
 import { buildCols, buildHeaderRows, gridTotals, fmtVal, deptLabel, isStrong, type Col, type HCell } from "@/composables/useSalaryGrid"
 import { buildPayslipDocument, payslipMonthLabel, type PayslipMeta } from "@/composables/usePayslip"
 import { ElMessage, ElMessageBox } from "element-plus"
 
 /* ====== state ====== */
 const curMonth = ref("")
+const reportMode = ref<'cost' | 'payment'>('cost')
 const items = ref<SalaryItem[]>([])
 const rows = ref<SalaryGridRow[]>([])
+const paymentRows = ref<SalaryPaymentMonthRow[]>([])
+const paymentTotal = ref(0)
 const loading = ref(false)
 
 /* ====== 列/表头/合计：数据与工资表页共用 useSalaryGrid（列跟随工资表），外观是独立财务报表风格 ====== */
@@ -89,7 +115,9 @@ const totals = computed<Record<string, number>>(() => gridTotals(items.value, ro
 const title = computed(() => {
   if (!curMonth.value) return "工资表"
   const [y, m] = curMonth.value.split("-")
-  return `${y}年${Number(m)}月工资表`
+  return reportMode.value === 'cost'
+    ? `${y}年${Number(m)}月工资成本表（按所属月）`
+    : `${y}年${Number(m)}月工资付款表（按实际付款月）`
 })
 
 let gridRequest = 0
@@ -98,10 +126,21 @@ async function fetchData() {
   if (!curMonth.value) curMonth.value = new Date().toISOString().slice(0, 7)
   loading.value = true
   try {
+    if (reportMode.value === 'payment') {
+      const report = await getSalaryPaymentMonthReport(curMonth.value)
+      if (current !== gridRequest) return
+      paymentRows.value = report?.rows || []
+      paymentTotal.value = report?.total_amount || 0
+      rows.value = []
+      items.value = []
+      return
+    }
     const g = await getSalaryGrid(curMonth.value)
     if (current !== gridRequest) return
     items.value = g?.items || []
     rows.value = g?.rows || []
+    paymentRows.value = []
+    paymentTotal.value = 0
   } catch (e: unknown) {
     ElMessage.error((e as { message?: string })?.message || "加载报表失败")
   } finally {
@@ -163,6 +202,7 @@ function printPayslipFromDialog() {
 }
 
 async function handlePrintAll() {
+  if (reportMode.value !== 'cost') return
   if (!rows.value.length) { ElMessage.warning("该月暂无工资记录，无法打印工资条"); return }
   try {
     await ElMessageBox.confirm(`将打印 ${rows.value.length} 位员工的工资条（每人一页 A4），是否继续？`, "批量打印工资条", { type: "info" })

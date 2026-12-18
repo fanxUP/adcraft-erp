@@ -15,7 +15,10 @@ from app.models.customer import Customer
 from app.models.outsource import OutsourceVendor
 from app.models.payment import Payment
 from app.models.project_cost import ProjectCost
+from app.models.salary_accounting import SalaryPaymentClaim
+from app.models.aerial import AerialReceiptMatch, AerialReceiptRefund
 from app.services.expenditure_service import ExpenditureService
+from app.services import vehicle_finance as vf
 from app.services.finance_category_service import FinanceCategoryService
 
 SUPPORTED_ACCOUNT_TYPES = {"bank", "wechat", "alipay", "cash", "other"}
@@ -238,6 +241,8 @@ class BankLedgerService:
             account_text = f"{account.name} {cls._account_label(account)}".casefold()
         matched = []
         for row in rows:
+            if not vf.matches(row, filters):
+                continue
             if start_date and row["entry_date"] < start_date.isoformat():
                 continue
             if end_date and row["entry_date"] > end_date.isoformat():
@@ -373,23 +378,43 @@ class BankLedgerService:
             if opening_date and paid_at < datetime.combine(opening_date, datetime.min.time()):
                 continue
             row_date = paid_at.date()
-            rows_by_account[account_id].append({
-                "id": str(payment["row_key"]), "entry_type": "source_payment",
-                "source_label": {
-                    "expense": "费用付款", "project_cost": "项目成本付款",
-                    "outsource_task": "外协付款", "outsource_payment": "外协付款",
-                }.get(payment["source_kind"], "ERP付款"),
-                "source_kind": payment["source_kind"], "source_id": str(payment["source_id"]),
-                "document_id": str(payment["document_id"]) if payment["document_id"] else None,
-                "document_type": payment["document_type"], "entry_date": row_date.isoformat(),
-                "summary": payment.get("description") or "", "remark": payment.get("remark"),
-                "counterparty_account": None, "counterparty_name": payment.get("supplier_name"),
-                "category": payment.get("category"), "_category_code": payment.get("category_code"),
-                "income_amount": MONEY_ZERO, "expense_amount": self._money(payment["amount"]),
-                "balance": None, "project_name": payment.get("project_name"),
-                "department": payment.get("department"),
-                "_sort": (row_date, 1, paid_at.isoformat(), str(payment["row_key"])),
-            })
+            rows_by_account[account_id].append(
+                {
+                    "id": str(payment["row_key"]),
+                    "entry_type": "source_payment",
+                    "source_label": {
+                        "expense": "费用付款",
+                        "project_cost": "项目成本付款",
+                        "outsource_task": "外协付款",
+                        "outsource_payment": "外协付款",
+                    }.get(payment["source_kind"], "ERP付款"),
+                    "source_no": payment.get("source_no"),
+                    "source_kind": payment["source_kind"],
+                    "source_id": str(payment["source_id"]),
+                    "document_id": str(payment["document_id"])
+                    if payment["document_id"]
+                    else None,
+                    "document_type": payment["document_type"],
+                    "entry_date": row_date.isoformat(),
+                    "summary": payment.get("description") or "",
+                    "remark": payment.get("remark"),
+                    "counterparty_account": None,
+                    "counterparty_name": payment.get("supplier_name"),
+                    "category": payment.get("category"),
+                    "_category_code": payment.get("category_code"),
+                    "income_amount": MONEY_ZERO,
+                    "expense_amount": self._money(payment["amount"]),
+                    "balance": None,
+                    "project_name": payment.get("project_name"),
+                    "department": payment.get("department"),
+                    "_sort": (
+                        row_date,
+                        1,
+                        paid_at.isoformat(),
+                        str(payment["row_key"]),
+                    ),
+                }
+            )
 
         for entry, receipt_linked in manual_entries:
             opening_date = opening_dates.get(entry.account_id)
@@ -423,6 +448,9 @@ class BankLedgerService:
                 "balance": opening_amount, "project_name": None, "department": None,
                 "_sort": (opening.entry_date, 0, "", str(opening.id)),
             })
+        await vf.decorate(
+            self.db, [r for group in rows_by_account.values() for r in group]
+        )
         return openings_by_account, rows_by_account
 
     async def _account_ledger_data(self, account):
@@ -636,6 +664,7 @@ class BankLedgerService:
         )
         self.db.add(entry)
         await self.db.flush()
+        await vf.save_links(self.db, entry, data, new=True)
         return entry, True
 
     async def update_entry(self, account_id: UUID, entry_id: UUID, data: dict):
@@ -647,6 +676,8 @@ class BankLedgerService:
         ).with_for_update())
         if entry is None:
             raise ValueError("手工台账流水不存在或不可编辑")
+        await self._ensure_salary_claim_unlinked(entry.id)
+        await self._ensure_aerial_receipt_unlinked(entry.id)
         if (
             entry.entry_date != data["entry_date"]
             or entry.direction != data["direction"]
@@ -716,7 +747,13 @@ class BankLedgerService:
             values["project_name"] = order.project_name
             values["department"] = order.department
 
+        from app.services.vehicle_links import guard
+        await guard(self.db, "entry", entry.id)
         before = self.audit_snapshot(entry)
+        if entry.direction != values["direction"] and await self.db.scalar(
+            select(vf.A.c.id).where(vf.A.c.refund_of == entry.id).limit(1)
+        ):
+            raise ValueError("已有退款引用，不可更改方向")
         entry.entry_date = entry_date
         entry.direction = values["direction"]
         entry.amount = self._money(values["amount"])
@@ -730,6 +767,7 @@ class BankLedgerService:
         entry.project_name = values.get("project_name")
         entry.department = values.get("department")
         entry.order_id = order_id
+        await vf.save_links(self.db, entry, data, new=False)
         await self.db.flush()
         return entry, before
 
@@ -742,8 +780,16 @@ class BankLedgerService:
         ).with_for_update())
         if entry is None:
             raise ValueError("手工台账流水不存在或不可删除")
+        await self._ensure_salary_claim_unlinked(entry.id)
+        await self._ensure_aerial_receipt_unlinked(entry.id, deleting=True)
         await self._ensure_receipt_unlinked(entry.id)
+        from app.services.vehicle_links import guard
+        await guard(self.db, "entry", entry.id)
         before = self.audit_snapshot(entry)
+        if await self.db.scalar(
+            select(vf.A.c.id).where(vf.A.c.refund_of == entry.id).limit(1)
+        ):
+            raise ValueError("已有退款引用，不可删除")
         await self.db.delete(entry)
         await self.db.flush()
         return before
@@ -753,6 +799,27 @@ class BankLedgerService:
             Payment.bank_ledger_entry_id == entry_id, Payment.active(),
         )):
             raise ValueError("流水已关联合同，请先在应收管理解除关联")
+
+    async def _ensure_salary_claim_unlinked(self, entry_id: UUID):
+        if await self.db.scalar(select(SalaryPaymentClaim.id).where(
+            SalaryPaymentClaim.bank_ledger_entry_id == entry_id,
+            SalaryPaymentClaim.is_voided.is_(False),
+        ).limit(1)):
+            raise ValueError("流水已认领工资，请先撤销工资认领再编辑或删除")
+
+    async def _ensure_aerial_receipt_unlinked(self, entry_id: UUID, *, deleting: bool = False):
+        query = select(AerialReceiptMatch.id).where(AerialReceiptMatch.bank_entry_id == entry_id)
+        if not deleting:
+            query = query.where(AerialReceiptMatch.status == "active")
+        if await self.db.scalar(query.limit(1)):
+            message = "流水留有高空作业收款匹配审计，不可删除" if deleting else "流水已匹配高空作业收款，请先撤销匹配再编辑"
+            raise ValueError(message)
+        if await self.db.scalar(
+            select(AerialReceiptRefund.id)
+            .where(AerialReceiptRefund.refund_entry_id == entry_id)
+            .limit(1)
+        ):
+            raise ValueError("退款流水已有高空作业退款核销审计，不可编辑或删除")
 
     async def _lock_business_request(self, request_id: UUID):
         await self.db.execute(

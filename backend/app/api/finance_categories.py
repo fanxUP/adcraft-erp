@@ -11,6 +11,7 @@ from app.core.permissions import (
     require_any_permission,
     require_permission,
 )
+from app.models.finance_category import FinanceCategory
 from app.models.user import User
 from app.schemas.common import error, success
 from app.schemas.finance_category import FinanceCategoryRename
@@ -24,15 +25,24 @@ router = APIRouter(prefix="/finance-categories", tags=["Finance Categories"])
 @router.get("/")
 async def list_finance_categories(
     db: AsyncSession = Depends(get_db),
-    _user: User = Depends(require_any_permission(PERM_EXPENSE_READ, PERM_COMPANY_ACCOUNT_LEDGER_READ)),
+    _user: User = Depends(
+        require_any_permission(PERM_EXPENSE_READ, PERM_COMPANY_ACCOUNT_LEDGER_READ)
+    ),
 ):
     categories = await FinanceCategoryService(db).list_categories()
-    return success([{
-        "id": str(category.id),
-        "name": category.name,
-        "code": category.code,
-        "sort_order": category.sort_order,
-    } for category in categories])
+    return success(
+        [
+            {
+                "id": str(category.id),
+                "name": category.name,
+                "code": category.code,
+                "sort_order": category.sort_order,
+                "vehicle_scope": category.vehicle_scope,
+                "vehicle_required": category.vehicle_required,
+            }
+            for category in categories
+        ]
+    )
 
 
 @router.patch("/{category_id}")
@@ -43,12 +53,32 @@ async def rename_finance_category(
     db: AsyncSession = Depends(get_db),
     user: User = Depends(require_permission(PERM_SYSTEM_SUPER_ADMIN)),
 ):
+    rules = data.model_dump(exclude_none=True, exclude={"name"})
+    if rules:
+        category = await db.get(FinanceCategory, category_id, with_for_update=True)
+        if not category:
+            return error(40001, "财务分类不存在")
+        if rules.get("vehicle_scope", category.vehicle_scope) == "none" and rules.get(
+            "vehicle_required", category.vehicle_required
+        ):
+            return error(40001, "未启用车辆范围时不能强制选车")
+        if (
+            category.code == "finance_category_003"
+            and rules.get("vehicle_scope", "aerial") != "aerial"
+        ):
+            return error(40001, "高空作业车分类仅允许作业车")
     try:
         result = await FinanceCategoryService(db).rename(category_id, data.name)
     except ValueError as exc:
         return error(40001, str(exc))
-
-    if result["previous_name"] != result["name"]:
+    if rules:
+        for key, value in rules.items():
+            setattr(category, key, value)
+        result.update(
+            vehicle_scope=category.vehicle_scope,
+            vehicle_required=category.vehicle_required,
+        )
+    if rules or result["previous_name"] != result["name"]:
         await log_operation(
             db,
             user.id,
@@ -59,6 +89,7 @@ async def rename_finance_category(
             ip_address=request.client.host if request.client else None,
             before_data={"name": result["previous_name"]},
             after_data={
+                **rules,
                 "name": result["name"],
                 "updated_bank_ledger_entries": result["updated_bank_ledger_entries"],
                 "updated_project_costs": result["updated_project_costs"],

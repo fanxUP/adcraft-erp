@@ -3,9 +3,10 @@
     <div class="page-header">
       <h2>车辆费用管理</h2>
       <div class="header-actions">
-        <el-button @click="showAddFuel" type="danger">新增油费</el-button>
-        <el-button @click="showAddMaintenance" type="danger">新增维修保养</el-button>
-        <el-button @click="showAddCost" type="danger">新增其他费用</el-button>
+        <VehicleMatches @changed="refreshExpenses" />
+        <el-button v-if="authStore.can('vehicle:create')" @click="showAddFuel" type="danger">新增油费</el-button>
+        <el-button v-if="authStore.can('vehicle:create')" @click="showAddMaintenance" type="danger">新增维修保养</el-button>
+        <el-button v-if="authStore.can('vehicle:create')" @click="showAddCost" type="danger">新增其他费用</el-button>
       </div>
     </div>
 
@@ -45,6 +46,9 @@
               {{ row.fuel_time ? new Date(row.fuel_time).toLocaleString('zh-CN') : '-' }}
             </template>
           </el-table-column>
+          <el-table-column prop="matched_amount" label="已匹配" width="100" />
+          <el-table-column prop="matchable_balance" label="可匹配" width="100" />
+          <el-table-column prop="allocated_amount" label="已分摊" width="100" />
           <el-table-column prop="amount" label="金额" width="120">
             <template #default="{ row }">
               ¥{{ row.amount?.toFixed(2) }}
@@ -79,7 +83,7 @@
           <el-table-column label="操作" width="200" fixed="right">
             <template #default="{ row }">
               <el-button link type="primary" size="small" @click="viewFuelDetail(row)">详情</el-button>
-              <el-button v-if="row.status === 'pending_review' && hasFinanceRole" link type="success" size="small" @click="reviewFuel(row)">审核</el-button>
+              <el-button v-if="row.status === 'pending_review' && canReview" link type="success" size="small" @click="reviewFuel(row)">审核</el-button>
             </template>
           </el-table-column>
         </el-table>
@@ -142,6 +146,9 @@
           </el-table-column>
           <el-table-column prop="maintenance_item" label="维修项目" min-width="150" />
           <el-table-column prop="repair_shop" label="维修厂" width="120" />
+          <el-table-column prop="matched_amount" label="已匹配" width="100" />
+          <el-table-column prop="matchable_balance" label="可匹配" width="100" />
+          <el-table-column prop="allocated_amount" label="已分摊" width="100" />
           <el-table-column prop="amount" label="金额" width="120">
             <template #default="{ row }">
               ¥{{ row.amount?.toFixed(2) }}
@@ -157,7 +164,7 @@
           <el-table-column label="操作" width="200" fixed="right">
             <template #default="{ row }">
               <el-button link type="primary" size="small" @click="viewMaintenanceDetail(row)">详情</el-button>
-              <el-button v-if="row.status === 'pending_review' && hasFinanceRole" link type="success" size="small" @click="reviewMaintenance(row)">审核</el-button>
+              <el-button v-if="row.status === 'pending_review' && canReview" link type="success" size="small" @click="reviewMaintenance(row)">审核</el-button>
             </template>
           </el-table-column>
         </el-table>
@@ -374,9 +381,22 @@
     <!-- 新增其他费用对话框 -->
     <el-dialog v-model="costDialogVisible" title="新增其他费用" width="600px" destroy-on-close :close-on-click-modal="false">
       <el-form :model="costForm" label-width="100px">
+        <el-form-item label="来源">
+          <el-select v-model="costForm.source_type" @change="costForm.source_id = ''">
+            <el-option label="独立费用" value="manual" />
+            <el-option label="加油费分摊" value="fuel" />
+            <el-option label="维修费分摊" value="maintenance" />
+          </el-select>
+        </el-form-item>
         <el-form-item label="车辆" required>
           <el-select v-model="costForm.vehicle_id" placeholder="选择车辆" style="width: 100%">
             <el-option v-for="v in vehicleOptions" :key="v.id" :label="`${v.plate_number} ${v.vehicle_name}`" :value="v.id" />
+          </el-select>
+        </el-form-item>
+        <el-form-item v-if="costForm.source_type !== 'manual'" label="原费用" required>
+          <el-select v-model="costForm.source_id" filterable :loading="sourcesBusy" :disabled="!costForm.vehicle_id" placeholder="选择同车已审核费用">
+            <el-option v-for="r in sources" :key="r.id" :value="r.id"
+              :label="r.label" :disabled="r.remaining <= 0" />
           </el-select>
         </el-form-item>
         <el-form-item label="费用类型" required>
@@ -388,7 +408,7 @@
           <el-input-number v-model="costForm.amount" :min="0" :precision="2" style="width: 100%" />
         </el-form-item>
         <el-form-item label="日期">
-          <el-date-picker v-model="costForm.allocation_date" type="date" placeholder="选择日期" style="width: 100%" />
+          <el-date-picker v-model="costForm.allocation_date" value-format="YYYY-MM-DD" type="date" placeholder="选择日期" style="width: 100%" />
         </el-form-item>
         <el-form-item label="备注">
           <el-input v-model="costForm.remark" type="textarea" :rows="2" />
@@ -431,7 +451,8 @@
 </template>
 
 <script setup lang="ts">
-import { ref, reactive, computed, onMounted } from 'vue'
+import VehicleMatches from '@/components/payments/VehicleMatches.vue'
+import { ref, reactive, computed, watch, onMounted } from 'vue'
 import { ElMessage } from 'element-plus'
 import { useAuthStore } from '@/stores/auth'
 import {
@@ -440,11 +461,11 @@ import {
   getCostAllocations, createCostAllocation,
   type FuelRecordResponse, type MaintenanceRecordResponse, type CostAllocationResponse,
 } from '@/api/vehicles'
-import { getVehicles, getDrivers, type VehicleResponse, type VehicleDriverResponse } from '@/api/vehicles'
-import { getUsers } from '@/api/users'
+import { getResponsibleOptions, getVehicles, getDrivers, type VehicleResponse, type VehicleDriverResponse } from '@/api/vehicles'
+
 
 const authStore = useAuthStore()
-const hasFinanceRole = computed(() => authStore.hasAnyRole(['admin', 'finance']))
+const canReview = computed(() => authStore.can('finance:review'))
 
 // ── 车辆/司机选项 ──────────────────────────────────────────────────────────────
 const vehicleOptions = ref<VehicleResponse[]>([])
@@ -467,11 +488,7 @@ const loadDriverOptions = async () => {
 
 const loadUserOptions = async () => {
   try {
-    const res = await getUsers({ page: 1, page_size: 100 })
-    userOptions.value = (res.items || []).map(user => ({
-      id: user.id,
-      real_name: user.real_name || user.username,
-    }))
+    userOptions.value = await getResponsibleOptions()
   } catch { /* ignore */ }
 }
 
@@ -595,7 +612,7 @@ const maintForm = reactive({
 })
 
 const costForm = reactive({
-  vehicle_id: '', cost_type: '', amount: 0, allocation_date: '', remark: '',
+  source_type: 'manual', source_id: '', vehicle_id: '', cost_type: '', amount: 0, allocation_date: '', remark: '',
 })
 
 const reviewForm = reactive({ status: 'approved', remark: '' })
@@ -619,8 +636,37 @@ const showAddMaintenance = () => {
   maintDialogVisible.value = true
 }
 
+function refreshExpenses() {
+  void loadFuelRecords()
+  void loadMaintenanceRecords()
+}
+const sources = ref<{ id: string; remaining: number; label: string }[]>([])
+const sourcesBusy = ref(false)
+watch(() => [costForm.source_type, costForm.vehicle_id] as const, async ([kind, vehicleId], _, cleanup) => {
+  costForm.source_id = ''
+  sources.value = []
+  sourcesBusy.value = false
+  if (!vehicleId || kind === 'manual') return
+  let stale = false
+  cleanup(() => { stale = true })
+  const load = kind === 'fuel' ? getFuelRecords : getMaintenanceRecords
+  sourcesBusy.value = true
+  try {
+    for (let page = 1; ; page++) {
+      const result = await load({ page, page_size: 100, vehicle_id: vehicleId, status: 'approved' })
+      if (stale) return
+      for (const row of result.items) {
+        const remaining = Math.round(Number(row.amount) * 100) - Math.round(Number(row.allocated_amount || 0) * 100)
+        sources.value.push({ id: row.id, remaining, label: '可分摊 ' + (remaining / 100).toFixed(2) + ' 元 · ' + row.id })
+      }
+      if (!result.items.length || sources.value.length >= result.total) break
+    }
+  } finally {
+    if (!stale) sourcesBusy.value = false
+  }
+})
 const showAddCost = () => {
-  Object.assign(costForm, { vehicle_id: '', cost_type: '', amount: 0, allocation_date: '', remark: '' })
+  Object.assign(costForm, { source_type: 'manual', source_id: '', vehicle_id: '', cost_type: '', amount: 0, allocation_date: '', remark: '' })
   costDialogVisible.value = true
 }
 
@@ -650,6 +696,7 @@ const submitMaintenance = async () => {
 
 const submitCost = async () => {
   if (!costForm.vehicle_id) return ElMessage.warning('请选择车辆')
+  if (costForm.source_type !== 'manual' && !costForm.source_id) return ElMessage.warning('请选择原费用')
   if (!costForm.cost_type) return ElMessage.warning('请选择费用类型')
   if (!costForm.amount) return ElMessage.warning('请输入金额')
   submitting.value = true
@@ -658,6 +705,7 @@ const submitCost = async () => {
     ElMessage.success('费用记录已创建')
     costDialogVisible.value = false
     loadCostAllocations()
+    refreshExpenses()
   } catch { /* handled */ } finally { submitting.value = false }
 }
 
@@ -758,7 +806,7 @@ const costTypeLabel = (t?: string) => {
 onMounted(() => {
   loadVehicleOptions()
   loadDriverOptions()
-  loadUserOptions()
+  if (authStore.can('vehicle:create')) loadUserOptions()
   loadFuelRecords()
 })
 </script>

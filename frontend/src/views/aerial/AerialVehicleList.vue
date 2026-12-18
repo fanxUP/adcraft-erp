@@ -57,8 +57,8 @@
           <span v-else>-</span>
         </template>
       </el-table-column>
-      <el-table-column label="操作" width="200" fixed="right">
-        <template #default="{ row }">
+      <el-table-column label="操作" width="290" fixed="right">
+        <template #default="{ row }"><FinanceHistory :id="row.id" :label="row.plate_number" /><VehicleAssignments field="aerial_vehicle_id" :id="row.id" :label="row.plate_number" />
           <el-button link type="primary" size="small" @click="handleEdit(row)">编辑</el-button>
           <el-popconfirm title="确定删除该车辆？" @confirm="handleDelete(row)">
             <template #reference>
@@ -121,6 +121,8 @@
 </template>
 
 <script setup lang="ts">
+import FinanceHistory from "@/components/payments/FinanceHistory.vue"
+import VehicleAssignments from "@/components/VehicleAssignments.vue"
 import { formatDate } from '@/utils/datetime'
 import { ref, reactive, computed, onMounted } from 'vue'
 import { ElMessage, ElMessageBox } from 'element-plus'

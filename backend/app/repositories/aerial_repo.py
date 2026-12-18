@@ -1,10 +1,10 @@
 """高空作业车台账模块 — Repository 层"""
 
 import uuid
-from datetime import date, datetime
+from datetime import date, datetime, timedelta
 from typing import Optional
 
-from sqlalchemy import select, func, and_, or_, delete, update
+from sqlalchemy import select, func, and_, or_, delete, case
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.models.aerial import (
@@ -12,6 +12,17 @@ from app.models.aerial import (
     AerialPersonnelWage, AerialVehicleCost, AerialSafetyCheck,
     AerialLedgerAttachment, AerialAttendanceRecord, AerialLedgerSettlement,
     AerialPersonnelAttachment, AerialAgentDraft, AerialVehicleAttachment,
+)
+from app.models.attendance import AttendanceBusinessSource
+from app.models.aerial import AerialReceiptMatch
+
+
+L = AerialDailyLedger
+DIRECT_COST = L.personnel_wage_amount + L.reimbursement_amount + L.vehicle_direct_cost
+COLLECTIBLE = and_(
+    L.unpaid_amount > 0,
+    L.payment_status.notin_(["free", "included_in_order"]),
+    L.settlement_type.notin_(["free", "included_in_order"]),
 )
 
 
@@ -32,7 +43,7 @@ class AerialRepository:
             q = q.where(AerialVehicle.status == status)
         count_q = select(func.count()).select_from(q.subquery())
         total = (await self.db.execute(count_q)).scalar() or 0
-        q = q.order_by(AerialVehicle.created_at.desc()).offset(skip).limit(limit)
+        q = q.order_by(AerialVehicle.created_at.desc(), AerialVehicle.id.desc()).offset(skip).limit(limit)
         rows = (await self.db.execute(q)).scalars().all()
         return list(rows), total
 
@@ -48,7 +59,6 @@ class AerialRepository:
 
     async def list_expiring_vehicles(self, days: int = 30):
         """保险/年检在 N 天内到期或已过期的车辆（未删除）。"""
-        from datetime import timedelta
         deadline = datetime.now() + timedelta(days=days)
         q = select(AerialVehicle).where(
             AerialVehicle.deleted_at.is_(None),
@@ -100,7 +110,7 @@ class AerialRepository:
             q = q.where(AerialPersonnel.status == status)
         count_q = select(func.count()).select_from(q.subquery())
         total = (await self.db.execute(count_q)).scalar() or 0
-        q = q.order_by(AerialPersonnel.created_at.desc()).offset(skip).limit(limit)
+        q = q.order_by(AerialPersonnel.created_at.desc(), AerialPersonnel.id.desc()).offset(skip).limit(limit)
         rows = (await self.db.execute(q)).scalars().all()
         return list(rows), total
 
@@ -136,6 +146,7 @@ class AerialRepository:
         self,
         date_from: Optional[str] = None,
         date_to: Optional[str] = None,
+        aerial_vehicle_id: str | None = None,
         personnel_id: Optional[str] = None,
         customer_name: Optional[str] = None,
         work_location: Optional[str] = None,
@@ -143,7 +154,7 @@ class AerialRepository:
         sort_by: Optional[str] = None,
         sort_order: str = "desc",
         skip: int = 0,
-        limit: int = 20,
+        limit: int | None = 20,
     ):
         # 排序白名单：只允许按这些字段排序（name 为人员姓名，需 join）
         SORTABLE = {
@@ -167,7 +178,9 @@ class AerialRepository:
         if date_from:
             q = q.where(AerialDailyLedger.work_date >= datetime.fromisoformat(date_from))
         if date_to:
-            q = q.where(AerialDailyLedger.work_date <= datetime.fromisoformat(date_to + "T23:59:59"))
+            q = q.where(AerialDailyLedger.work_date < datetime.fromisoformat(date_to) + timedelta(days=1))
+        if aerial_vehicle_id:
+            q = q.where(L.aerial_vehicle_id == uuid.UUID(aerial_vehicle_id))
         if personnel_id:
             q = q.where(AerialDailyLedger.personnel_id == uuid.UUID(personnel_id))
         if customer_name:
@@ -182,9 +195,9 @@ class AerialRepository:
         if order_col is not None:
             direction = order_col.asc() if sort_order == "asc" else order_col.desc()
             # 加次级排序保证稳定
-            q = q.order_by(direction, AerialDailyLedger.work_date.desc(), AerialDailyLedger.created_at.desc())
+            q = q.order_by(direction, AerialDailyLedger.work_date.desc(), AerialDailyLedger.created_at.desc(), L.id.desc())
         else:
-            q = q.order_by(AerialDailyLedger.work_date.desc(), AerialDailyLedger.created_at.desc())
+            q = q.order_by(AerialDailyLedger.work_date.desc(), AerialDailyLedger.created_at.desc(), L.id.desc())
         q = q.offset(skip).limit(limit)
         rows = (await self.db.execute(q)).scalars().all()
         return list(rows), total
@@ -193,6 +206,7 @@ class AerialRepository:
         self,
         date_from: Optional[str] = None,
         date_to: Optional[str] = None,
+        aerial_vehicle_id: str | None = None,
         personnel_id: Optional[str] = None,
         customer_name: Optional[str] = None,
         work_location: Optional[str] = None,
@@ -204,12 +218,14 @@ class AerialRepository:
             func.coalesce(func.sum(AerialDailyLedger.quantity), 0).label("quantity"),
             func.coalesce(func.sum(AerialDailyLedger.receivable_amount), 0).label("receivable_amount"),
             func.coalesce(func.sum(AerialDailyLedger.received_amount), 0).label("received_amount"),
-            func.coalesce(func.sum(AerialDailyLedger.unpaid_amount), 0).label("unpaid_amount"),
+            func.coalesce(func.sum(case((COLLECTIBLE, L.unpaid_amount), else_=0)), 0).label("unpaid_amount"),
         )
         if date_from:
             q = q.where(AerialDailyLedger.work_date >= datetime.fromisoformat(date_from))
         if date_to:
-            q = q.where(AerialDailyLedger.work_date <= datetime.fromisoformat(date_to + "T23:59:59"))
+            q = q.where(AerialDailyLedger.work_date < datetime.fromisoformat(date_to) + timedelta(days=1))
+        if aerial_vehicle_id:
+            q = q.where(L.aerial_vehicle_id == uuid.UUID(aerial_vehicle_id))
         if personnel_id:
             q = q.where(AerialDailyLedger.personnel_id == uuid.UUID(personnel_id))
         if customer_name:
@@ -239,8 +255,11 @@ class AerialRepository:
         rows = (await self.db.execute(q)).all()
         return [r[0] for r in rows]
 
-    async def get_ledger(self, ledger_id: uuid.UUID):
-        return (await self.db.execute(select(AerialDailyLedger).where(AerialDailyLedger.id == ledger_id))).scalar_one_or_none()
+    async def get_ledger(self, ledger_id: uuid.UUID, *, lock=False):
+        q = select(L).where(L.id == ledger_id)
+        if lock:
+            q = q.with_for_update().execution_options(populate_existing=True)
+        return (await self.db.execute(q)).scalar_one_or_none()
 
     async def create_ledger(self, data: dict):
         obj = AerialDailyLedger(**data)
@@ -258,26 +277,32 @@ class AerialRepository:
         return obj
 
     async def delete_ledger(self, obj: AerialDailyLedger):
-        """硬删除台账，并清理所有指向它的子表记录（子表外键无级联）。"""
-        ledger_id = obj.id
-        for model in (
-            AerialLedgerAttachment, AerialSafetyCheck, AerialPersonnelExpense,
-            AerialPersonnelWage, AerialVehicleCost, AerialLedgerSettlement,
-        ):
-            await self.db.execute(delete(model).where(model.ledger_id == ledger_id))
-        await self.db.execute(
-            update(AerialAgentDraft)
-            .where(AerialAgentDraft.created_ledger_id == ledger_id)
-            .values(created_ledger_id=None)
-        )
-        await self.db.execute(delete(AerialDailyLedger).where(AerialDailyLedger.id == ledger_id))
+        # Parent is locked; keep all source documents, including confirmed drafts.
+        participant_ids = [person.id for person in obj.participants]
+        source_decision = select(AttendanceBusinessSource.id).where(
+            or_(
+                and_(
+                    AttendanceBusinessSource.source_type == "aerial_ledger_primary",
+                    AttendanceBusinessSource.source_id == obj.id,
+                ),
+                and_(
+                    AttendanceBusinessSource.source_type == "aerial_participant",
+                    AttendanceBusinessSource.source_id.in_(participant_ids or [uuid.UUID(int=0)]),
+                ),
+            )
+        ).limit(1)
+        if any((obj.attachments, obj.safety_checks, obj.expenses, obj.wages,
+                obj.vehicle_costs, obj.settlements, obj.participants)) or await self.db.scalar(
+            select(AerialAgentDraft.id).where(AerialAgentDraft.created_ledger_id == obj.id).limit(1)
+        ) or await self.db.scalar(source_decision):
+            raise ValueError("作业已有关联记录，禁止删除")
+        await self.db.execute(delete(L).where(L.id == obj.id))
         await self.db.flush()
 
     async def count_ledgers_today(self, dt) -> int:
-        from datetime import date as date_type
-        target = dt.date() if hasattr(dt, 'date') else dt
+        target = dt.date() if hasattr(dt, "date") else dt
         q = select(func.count()).select_from(AerialDailyLedger).where(
-            func.date(AerialDailyLedger.work_date) == target
+            L.ledger_no.startswith(f"GT-{target:%Y%m%d}-")
         )
         return (await self.db.execute(q)).scalar() or 0
 
@@ -298,12 +323,19 @@ class AerialRepository:
         )
         return (await self.db.execute(q)).scalars().all()
 
-    async def get_settlement(self, settlement_id: uuid.UUID):
-        return (await self.db.execute(
-            select(AerialLedgerSettlement).where(AerialLedgerSettlement.id == settlement_id)
-        )).scalar_one_or_none()
+    async def get_settlement(self, settlement_id: uuid.UUID, *, lock: bool = False):
+        query = select(AerialLedgerSettlement).where(AerialLedgerSettlement.id == settlement_id)
+        if lock:
+            query = query.with_for_update()
+        return (await self.db.execute(query)).scalar_one_or_none()
 
     async def delete_settlement(self, obj):
+        if await self.db.scalar(
+            select(AerialReceiptMatch.id)
+            .where(AerialReceiptMatch.settlement_id == obj.id)
+            .limit(1)
+        ):
+            raise ValueError("结算记录已有银行流水匹配，请先撤销匹配后再删除")
         await self.db.delete(obj)
         await self.db.flush()
         return obj
@@ -311,7 +343,8 @@ class AerialRepository:
     async def sum_settlements(self, ledger_id: uuid.UUID) -> float:
         """台账下全部结算流水金额之和（与实收一致）。"""
         q = select(func.coalesce(func.sum(AerialLedgerSettlement.amount), 0)).where(
-            AerialLedgerSettlement.ledger_id == ledger_id
+            AerialLedgerSettlement.ledger_id == ledger_id,
+            AerialLedgerSettlement.is_voided.is_(False),
         )
         return float((await self.db.execute(q)).scalar())
 
@@ -319,7 +352,7 @@ class AerialRepository:
         """最近登记的一条结算流水。"""
         q = (
             select(AerialLedgerSettlement)
-            .where(AerialLedgerSettlement.ledger_id == ledger_id)
+            .where(AerialLedgerSettlement.ledger_id == ledger_id, AerialLedgerSettlement.is_voided.is_(False))
             .order_by(AerialLedgerSettlement.created_at.desc())
             .limit(1)
         )
@@ -358,7 +391,8 @@ class AerialRepository:
         return list(rows), total
 
     async def get_expense(self, expense_id: uuid.UUID):
-        return (await self.db.execute(select(AerialPersonnelExpense).where(AerialPersonnelExpense.id == expense_id))).scalar_one_or_none()
+        q = select(AerialPersonnelExpense).where(AerialPersonnelExpense.id == expense_id).with_for_update()
+        return (await self.db.execute(q.execution_options(populate_existing=True))).scalar_one_or_none()
 
     async def create_expense(self, data: dict):
         obj = AerialPersonnelExpense(**data)
@@ -446,7 +480,8 @@ class AerialRepository:
         return list(rows), total
 
     async def get_cost(self, cost_id: uuid.UUID):
-        return (await self.db.execute(select(AerialVehicleCost).where(AerialVehicleCost.id == cost_id))).scalar_one_or_none()
+        q = select(AerialVehicleCost).where(AerialVehicleCost.id == cost_id).with_for_update()
+        return (await self.db.execute(q.execution_options(populate_existing=True))).scalar_one_or_none()
 
     async def create_cost(self, data: dict):
         obj = AerialVehicleCost(**data)
@@ -457,7 +492,7 @@ class AerialRepository:
 
     async def update_cost(self, obj: AerialVehicleCost, data: dict):
         for k, v in data.items():
-            if v is not None and hasattr(obj, k):
+            if v is not None or k in {"ledger_id", "handler_id", "payer_id", "reviewed_by", "reviewed_at"}:
                 setattr(obj, k, v)
         await self.db.flush()
         await self.db.refresh(obj)
@@ -520,11 +555,12 @@ class AerialRepository:
             func.count(AerialDailyLedger.id).label("trip_count"),
             func.coalesce(func.sum(AerialDailyLedger.receivable_amount), 0).label("receivable"),
             func.coalesce(func.sum(AerialDailyLedger.received_amount), 0).label("received"),
-            func.coalesce(func.sum(AerialDailyLedger.unpaid_amount), 0).label("unpaid"),
+            func.coalesce(func.sum(case((COLLECTIBLE, L.unpaid_amount), else_=0)), 0).label("unpaid"),
             func.coalesce(func.sum(AerialDailyLedger.personnel_wage_amount), 0).label("wages"),
             func.coalesce(func.sum(AerialDailyLedger.reimbursement_amount), 0).label("reimbursements"),
             func.coalesce(func.sum(AerialDailyLedger.vehicle_direct_cost), 0).label("vehicle_costs"),
-            func.coalesce(func.sum(AerialDailyLedger.gross_profit), 0).label("gross_profit"),
+            func.coalesce(func.sum(L.received_amount - DIRECT_COST), 0).label("gross_profit"),
+            func.coalesce(func.sum(L.final_amount - DIRECT_COST), 0).label("estimated_profit"),
         ).where(base)
         row = (await self.db.execute(q)).one()
         return {
@@ -536,6 +572,7 @@ class AerialRepository:
             "reimbursements": float(row.reimbursements),
             "vehicle_costs": float(row.vehicle_costs),
             "gross_profit": float(row.gross_profit),
+            "estimated_profit": float(row.estimated_profit),
         }
 
     async def get_monthly_summary(self, year_month: str):
@@ -546,12 +583,12 @@ class AerialRepository:
             func.count(func.distinct(func.date(AerialDailyLedger.work_date))).label("work_days"),
             func.coalesce(func.sum(AerialDailyLedger.receivable_amount), 0).label("receivable"),
             func.coalesce(func.sum(AerialDailyLedger.received_amount), 0).label("received"),
-            func.coalesce(func.sum(AerialDailyLedger.unpaid_amount), 0).label("unpaid"),
+            func.coalesce(func.sum(case((COLLECTIBLE, L.unpaid_amount), else_=0)), 0).label("unpaid"),
             func.coalesce(func.sum(AerialDailyLedger.personnel_wage_amount), 0).label("wages"),
             func.coalesce(func.sum(AerialDailyLedger.reimbursement_amount), 0).label("reimbursements"),
             func.coalesce(func.sum(AerialDailyLedger.vehicle_direct_cost), 0).label("vehicle_costs"),
-            func.coalesce(func.sum(AerialDailyLedger.gross_profit), 0).label("gross_profit"),
-            func.coalesce(func.sum(AerialDailyLedger.estimated_profit), 0).label("estimated_profit"),
+            func.coalesce(func.sum(L.received_amount - DIRECT_COST), 0).label("gross_profit"),
+            func.coalesce(func.sum(L.final_amount - DIRECT_COST), 0).label("estimated_profit"),
         ).where(base)
         row = (await self.db.execute(q)).one()
         return {
@@ -567,22 +604,41 @@ class AerialRepository:
             "estimated_profit": float(row.estimated_profit),
         }
 
-    async def get_unpaid_ledgers(self, skip: int = 0, limit: int = 20):
-        q = select(AerialDailyLedger).where(
-            and_(
-                AerialDailyLedger.unpaid_amount > 0,
-                AerialDailyLedger.payment_status.notin_(["free", "included_in_order"]),
+    async def profit_snapshot(self, details):
+        # One statement gives a consistent snapshot even under READ COMMITTED.
+        # Aggregate each child separately so multiple charges never multiply wages.
+        q = select(L.id, L.ledger_no, L.updated_at, L.final_amount, L.gross_profit, L.estimated_profit)
+        for field, (relation, column, _) in details.items():
+            child = getattr(L, relation).property.mapper.class_
+            totals = select(
+                child.ledger_id, func.count().label("entries"), func.sum(getattr(child, column)).label("amount")
             )
-        ).order_by(AerialDailyLedger.work_date.desc())
-        count_q = select(func.count()).select_from(q.subquery())
-        total = (await self.db.execute(count_q)).scalar() or 0
-        q = q.offset(skip).limit(limit)
-        rows = (await self.db.execute(q)).scalars().all()
-        return list(rows), total
+            if child in (AerialVehicleCost, AerialPersonnelExpense):
+                totals = totals.where(child.review_status == "approved")
+            totals = totals.group_by(child.ledger_id).subquery()
+            q = q.outerjoin(totals, totals.c.ledger_id == L.id).add_columns(
+                getattr(L, field), totals.c.entries.label(field + "_count"), totals.c.amount.label(field + "_sum")
+            )
+        with self.db.no_autoflush:
+            return (await self.db.execute(q.order_by(L.id))).mappings()
+
+    async def get_unpaid_ledgers(self, skip=0, limit=20, *, date_from="", date_to="", customer_name=""):
+        q = select(L).where(COLLECTIBLE)
+        if date_from:
+            q = q.where(L.work_date >= date.fromisoformat(date_from))
+        if date_to:
+            q = q.where(L.work_date < date.fromisoformat(date_to) + timedelta(days=1))
+        if customer_name:
+            q = q.where(L.customer_name.ilike(f"%{customer_name}%"))
+        totals = q.with_only_columns(func.count(L.id), func.coalesce(func.sum(L.unpaid_amount), 0))
+        count, unpaid = (await self.db.execute(totals)).one()
+        page = q.order_by(L.work_date.desc(), L.id.desc()).offset(skip).limit(limit)
+        return list((await self.db.scalars(page)).all()), count, float(unpaid)
 
     async def get_pending_reimbursements(self, skip: int = 0, limit: int = 20):
         q = select(AerialPersonnelExpense).where(
-            AerialPersonnelExpense.reimbursement_status == "pending_reimbursement"
+            AerialPersonnelExpense.reimbursement_status == "pending_reimbursement",
+            AerialPersonnelExpense.review_status == "approved",
         ).order_by(AerialPersonnelExpense.expense_date.desc())
         count_q = select(func.count()).select_from(q.subquery())
         total = (await self.db.execute(count_q)).scalar() or 0
@@ -591,16 +647,8 @@ class AerialRepository:
         return list(rows), total
 
     async def get_cost_by_type(self, year_month: Optional[str] = None):
-        """费用分类汇总（创建即登记，全部费用计入，与台账 vehicle_direct_cost 口径一致）"""
-        q = select(
-            AerialVehicleCost.cost_type,
-            func.coalesce(func.sum(AerialVehicleCost.amount), 0).label("total"),
-        )
-        if year_month:
-            q = q.where(func.to_char(AerialVehicleCost.cost_date, 'YYYY-MM') == year_month)
-        q = q.group_by(AerialVehicleCost.cost_type)
-        rows = (await self.db.execute(q)).all()
-        return [{"cost_type": r[0], "total": float(r[1])} for r in rows]
+        from app.services.vehicle_links import monthly_costs
+        return await monthly_costs(self.db, year_month)
 
     async def get_personnel_summary(self, year_month: str):
         """人员工资月度汇总"""
@@ -655,7 +703,7 @@ class AerialRepository:
             q = q.where(AerialAttendanceRecord.att_date <= datetime.fromisoformat(date_to).date())
         count_q = select(func.count()).select_from(q.subquery())
         total = (await self.db.execute(count_q)).scalar() or 0
-        q = q.order_by(AerialAttendanceRecord.att_date.desc()).offset(skip).limit(limit)
+        q = q.order_by(AerialAttendanceRecord.att_date.desc(), AerialAttendanceRecord.id.desc()).offset(skip).limit(limit)
         rows = (await self.db.execute(q)).scalars().all()
         return list(rows), total
 

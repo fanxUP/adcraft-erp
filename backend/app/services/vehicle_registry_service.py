@@ -1,4 +1,6 @@
 from app.core.file_security import read_upload
+from app.services.vehicle_people import bind
+from app.models.vehicle import VehicleDriver
 import os
 import uuid
 from datetime import datetime
@@ -261,6 +263,7 @@ class VehicleRegistryService(VehicleServiceBase):
                 data["license_expire_date"] = datetime.fromisoformat(data["license_expire_date"])
             except ValueError:
                 data["license_expire_date"] = None
+        await bind(self.db, VehicleDriver, data, user=self.current_user)
         d = await self.repo.create_driver(data)
 
         await log_operation(
@@ -289,6 +292,7 @@ class VehicleRegistryService(VehicleServiceBase):
                 data["license_expire_date"] = None
 
         before = self._driver_to_dict(d)
+        await bind(self.db, VehicleDriver, data, d, user=self.current_user)
         d = await self.repo.update_driver(d, data)
 
         await log_operation(
@@ -354,8 +358,8 @@ class VehicleRegistryService(VehicleServiceBase):
     def _driver_to_dict(self, d) -> dict:
         return {
             "id": str(d.id),
-            "employee_id": str(d.employee_id) if d.employee_id else None,
-            "employee_name": d.employee.real_name if d.employee else None,
+            "employee_id": str(d.hr_employee_id) if d.hr_employee_id else None,
+            "employee_name": d.hr_employee_name if d.hr_employee_id else None,
             "driver_name": d.driver_name,
             "phone": d.phone,
             "license_no": d.license_no,

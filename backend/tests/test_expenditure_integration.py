@@ -804,3 +804,40 @@ async def test_reconciled_source_cannot_be_lowered_or_deleted_below_allocated_am
         await ExpenseService(db).delete_expense(ids["expense"])
     with pytest.raises(ValueError, match="存在已核实付款日期"):
         await ProjectCostService(db).delete_cost(cost_id)
+
+
+async def test_vehicle_ownership_preserves_cash_grain_and_snapshot(fixture_db):
+    from app.models.aerial import AerialVehicle
+    from app.models.employee import Employee
+    from app.models.finance_category import FinanceCategory
+    from app.services.vehicle_finance import save_links
+
+    db, svc, ids = fixture_db
+    vehicle = AerialVehicle(plate_number="V-P3", vehicle_name="测试", status="maintenance")
+    staff = Employee(employee_no="E-P3", name="员工", employment_status="active", is_active=True)
+    category = FinanceCategory(name="旧分类", code="finance_category_003", vehicle_scope="aerial", vehicle_required=True)
+    db.add_all([vehicle, staff, category])
+    await db.flush()
+    expense = await db.get(Expense, ids["expense"])
+    expense.category = category.name
+    expense.payable_amount = 600
+    data = dict(
+        vehicle_allocations=[dict(vehicle_type="aerial", vehicle_id=vehicle.id, nature="工资", month="2026-09")],
+        personnel_links=[dict(kind="employee", person_id=staff.id, role=r) for r in ("经办人", "收款人")],
+    )
+    with pytest.raises(ValueError, match="请选择车辆"):
+        await save_links(db, expense, {}, new=True)
+    await save_links(db, expense, data, new=True)
+    vehicle.deleted_at = datetime.now()
+    await db.flush()
+    filters = ExpenditureFilters(ownership=dict(vehicle_id=vehicle.id, person_id=staff.id, ownership_month="2026-09"))
+    for view, amount in [("ledger", 1000), ("disbursements", 400)]:
+        result = await svc.list_records(view, filters=filters)
+        assert result["total"] == 1
+        assert result["summary"]["amount"] == amount
+        assert result["items"][0]["vehicle_allocations"][0]["plate"] == "V-P3"
+        assert len(result["items"][0]["personnel_links"]) == 2
+    await save_links(db, expense, dict(vehicle_allocations=[], personnel_links=[]), new=False)
+    assert (await svc.list_records("ledger", filters=filters))["total"] == 0
+    with pytest.raises(ValueError, match="车辆已停用"):
+        await save_links(db, expense, data, new=True)

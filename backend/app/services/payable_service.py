@@ -697,6 +697,9 @@ class PayableService:
             raise ValueError("付款流水不存在")
         if payment.is_voided:
             raise ValueError("该付款流水已撤销")
+        if normalized_type == "expense":
+            from app.services.vehicle_links import guard
+            await guard(self.db, "expense", source_id)
         payment.is_voided = True
         payment.void_reason = reason
         payment.voided_at = _utc_now()

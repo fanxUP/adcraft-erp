@@ -1,3 +1,4 @@
+import type { Filters, Linked } from './vehicleFinance'
 import { get, post, put, del } from './index'
 
 export type CompanyAccountType = 'bank' | 'wechat' | 'alipay' | 'cash' | 'other'
@@ -21,7 +22,7 @@ export const accountTypeLabels: Record<CompanyAccountType, string> = {
 }
 export const getCompanyAccounts = () => get<CompanyAccount[]>('/company-accounts/')
 export const getCompanyAccountOptions = () => get<CompanyAccount[]>('/company-accounts/options', { params: { include_inactive: true } })
-export interface BankLedgerRow {
+export interface BankLedgerRow extends Linked {
   id: string
   entry_type: 'opening_balance' | 'source_payment' | 'source_receipt' | 'manual' | 'monthly_total' | 'yearly_total'
   source_label: string
@@ -76,7 +77,7 @@ export interface BankLedgerResult {
     expense_amount: number
   }
 }
-export interface BankLedgerSearchFilters {
+export interface BankLedgerSearchFilters extends Filters {
   keyword?: string
   start_date?: string
   end_date?: string

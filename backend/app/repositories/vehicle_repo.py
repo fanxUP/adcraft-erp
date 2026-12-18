@@ -191,8 +191,11 @@ class VehicleRepository:
 
     # ── 派车单 ──────────────────────────────────────────────────────────────────
 
-    async def get_dispatch_by_id(self, dispatch_id: UUID) -> VehicleDispatch | None:
-        result = await self.db.execute(select(VehicleDispatch).where(VehicleDispatch.id == dispatch_id))
+    async def get_dispatch_by_id(self, dispatch_id: UUID, *, lock: bool = False) -> VehicleDispatch | None:
+        query = select(VehicleDispatch).where(VehicleDispatch.id == dispatch_id)
+        if lock:
+            query = query.with_for_update().execution_options(populate_existing=True)
+        result = await self.db.execute(query)
         return result.scalar_one_or_none()
 
     async def list_dispatches(

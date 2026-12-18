@@ -1,6 +1,6 @@
 import uuid
 from datetime import date, datetime
-from sqlalchemy import Boolean, Date, DateTime, Index, Numeric, String, Text, ForeignKey, text
+from sqlalchemy import CheckConstraint, Boolean, Date, DateTime, Index, Numeric, String, Text, ForeignKey, text
 from sqlalchemy.dialects.postgresql import UUID, JSONB
 from sqlalchemy.orm import Mapped, mapped_column, relationship
 from app.models.base import Base, TimestampMixin, SoftDeleteMixin
@@ -46,3 +46,25 @@ class Employee(Base, TimestampMixin, SoftDeleteMixin):
     user = relationship("User", foreign_keys=[user_id], lazy="joined")
     remark: Mapped[str | None] = mapped_column(Text, nullable=True)
     is_active: Mapped[bool] = mapped_column(Boolean, default=True)
+
+
+class VehicleAssignment(Base, TimestampMixin):
+    __tablename__ = "employee_vehicle_assignments"
+    __table_args__ = (
+        CheckConstraint("num_nonnulls(vehicle_id,aerial_vehicle_id)=1", name="ck_assignment_target"),
+        CheckConstraint("end_date IS NULL OR end_date >= start_date", name="ck_assignment_period"),
+        Index("ix_assignment_employee_period", "employee_id", "start_date", "end_date"),
+    )
+    id: Mapped[uuid.UUID] = mapped_column(primary_key=True, default=uuid.uuid4)
+    employee_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("employees.id"))
+    vehicle_id: Mapped[uuid.UUID | None] = mapped_column(ForeignKey("vehicles.id"), index=True)
+    aerial_vehicle_id: Mapped[uuid.UUID | None] = mapped_column(ForeignKey("aerial_vehicles.id"), index=True)
+    role: Mapped[str] = mapped_column(String(32))
+    start_date: Mapped[date]
+    end_date: Mapped[date | None]
+    is_default: Mapped[bool] = mapped_column(default=False)
+    version: Mapped[int] = mapped_column(default=1)
+    created_by: Mapped[uuid.UUID | None] = mapped_column(ForeignKey("users.id"))
+    cancelled_at: Mapped[datetime | None]
+    cancellation_reason: Mapped[str | None] = mapped_column(String(128))
+    cancelled: Mapped[bool] = mapped_column(default=False)

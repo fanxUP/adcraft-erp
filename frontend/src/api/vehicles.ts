@@ -1,5 +1,10 @@
+import type { VehicleMatchBalance } from './vehicleFinance'
 import { get, post, patch, del } from './index'
 import { PaginatedData } from '@/types/api'
+
+export function getResponsibleOptions() {
+  return get<{ id: string; real_name: string }[]>('/vehicles/responsible-options')
+}
 
 export interface VehicleResponse {
   id: string
@@ -157,7 +162,7 @@ export function deleteDriver(id: string) {
 
 // ── 油费记录 ──────────────────────────────────────────────────────────────────
 
-export interface FuelRecordResponse {
+export interface FuelRecordResponse extends VehicleMatchBalance {
   id: string
   vehicle_id: string
   vehicle_name?: string
@@ -207,7 +212,7 @@ export function reviewFuelRecord(id: string, data: { status: string; remark?: st
 
 // ── 维修保养记录 ──────────────────────────────────────────────────────────────
 
-export interface MaintenanceRecordResponse {
+export interface MaintenanceRecordResponse extends VehicleMatchBalance {
   id: string
   vehicle_id: string
   vehicle_name?: string
@@ -290,7 +295,7 @@ export function createCostAllocation(data: Partial<CostAllocationResponse>) {
 
 // ── 保险/年检/证件 ──────────────────────────────────────────────────────
 
-export interface CertificateResponse {
+export interface CertificateResponse extends VehicleMatchBalance {
   id: string
   vehicle_id?: string
   vehicle_name?: string
@@ -389,7 +394,7 @@ export function deleteVehicleAttachment(id: string) {
 
 // ── 违章/事故/异常 ──────────────────────────────────────────────────────────
 
-export interface IncidentResponse {
+export interface IncidentResponse extends VehicleMatchBalance {
   id: string
   vehicle_id?: string
   vehicle_name?: string

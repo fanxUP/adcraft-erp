@@ -44,11 +44,15 @@ from app.api import (
     customers,
     departments,
     employees,
+    vehicle_people,
     employment_histories,
     finance_center,
+    finance_performance,
     company_accounts,
     framework_contracts,
     finance_categories,
+    vehicle_finance,
+    vehicle_links,
     inventory,
     leaves,
     notifications,
@@ -63,6 +67,7 @@ from app.api import (
     reports,
     salaries,
     salary_rules,
+    salary_operation_rules,
     suppliers,
     tasks,
     users,
@@ -330,11 +335,14 @@ app.include_router(quotes.router, prefix="/api/v1")
 app.include_router(orders.router, prefix="/api/v1")
 app.include_router(contracts.router, prefix="/api/v1")
 app.include_router(framework_contracts.router, prefix="/api/v1")
+app.include_router(vehicle_people.router, prefix="/api/v1")
 app.include_router(employees.router, prefix="/api/v1")
 app.include_router(attendance.router, prefix="/api/v1")
 app.include_router(departments.router, prefix="/api/v1")
 app.include_router(salaries.router, prefix="/api/v1")
+app.include_router(salaries.claims_router, prefix="/api/v1")
 
+app.include_router(salary_operation_rules.router, prefix="/api/v1")
 app.include_router(salary_rules.router, prefix="/api/v1")
 app.include_router(employment_histories.router, prefix="/api/v1")
 app.include_router(leaves.router, prefix="/api/v1")
@@ -348,10 +356,13 @@ app.include_router(payments.stmt_router, prefix="/api/v1")
 app.include_router(payments.exp_router, prefix="/api/v1")
 app.include_router(payments.cost_router, prefix="/api/v1")
 app.include_router(finance_center.router, prefix="/api/v1")
+app.include_router(finance_performance.router, prefix="/api/v1")
 app.include_router(finance_categories.router, prefix="/api/v1")
 app.include_router(payables.router, prefix="/api/v1")
 app.include_router(suppliers.router, prefix="/api/v1")
 app.include_router(company_accounts.router, prefix="/api/v1")
+app.include_router(vehicle_finance.router, prefix="/api/v1")
+app.include_router(vehicle_links.router, prefix="/api/v1")
 app.include_router(reports.router, prefix="/api/v1")
 app.include_router(outsource.router, prefix="/api/v1")
 app.include_router(inventory.router, prefix="/api/v1")
@@ -387,8 +398,10 @@ app.include_router(aerial.safety_router, prefix="/api/v1", dependencies=RESOURCE
 app.include_router(aerial.attachment_router, prefix="/api/v1", dependencies=RESOURCE_CENTER_DEPENDENCIES)
 app.include_router(aerial.dashboard_router, prefix="/api/v1", dependencies=RESOURCE_CENTER_DEPENDENCIES)
 app.include_router(aerial.report_router, prefix="/api/v1", dependencies=RESOURCE_CENTER_DEPENDENCIES)
+app.include_router(aerial.profit_router, prefix="/api/v1", dependencies=RESOURCE_CENTER_DEPENDENCIES)
 app.include_router(aerial.agent_router, prefix="/api/v1", dependencies=RESOURCE_CENTER_DEPENDENCIES)
 app.include_router(aerial.attendance_router, prefix="/api/v1", dependencies=RESOURCE_CENTER_DEPENDENCIES)
+app.include_router(aerial.receipt_router, prefix="/api/v1", dependencies=RESOURCE_CENTER_DEPENDENCIES)
 
 # WebSocket endpoints
 app.add_api_websocket_route("/ws/notifications", notifications.websocket_notifications)

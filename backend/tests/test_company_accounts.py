@@ -342,3 +342,59 @@ async def test_account_api_permissions_historical_assignment_and_audit(fixture_d
         assert (await client.post("/company-accounts/", json={"name": "只读越权", "account_type": "cash"})).status_code == 403
         current = viewer("company_account:select")
         assert (await client.put(f"/company-accounts/assignments/expense/{ids['expense']}", json={"payment_account_id": account["id"]})).status_code == 403
+
+
+async def test_vehicle_bank_links_are_atomic_and_do_not_recalculate_balances(fixture_db):  # noqa: F811
+    from app.api.vehicle_finance import router as ownership_router
+    from app.models.aerial import AerialVehicle
+    from app.models.finance_category import FinanceCategory
+    from app.services.finance_category_service import FinanceCategoryService
+
+    db, _, _ = fixture_db
+    category = FinanceCategory(name="作业车", code="finance_category_003", vehicle_scope="aerial", vehicle_required=True)
+    vehicle = AerialVehicle(plate_number="V3", vehicle_name="登高车", status="in_use")
+    db.add_all([category, vehicle])
+    await db.flush()
+    account = UUID((await cash(db, "测试车辆账户"))["id"])
+    current = viewer(
+        "company_account:ledger_create", "company_account:ledger_read", "expense:read",
+        "company_account:select", "company_account:read", "finance:view_cost",
+        "outsource_center:read", "outsource_payment:read", "outsource_task:read",
+    )
+    current.id, current.username, current.real_name = None, "测试", "测试"
+    service = BankLedgerService(db, current)
+    await service.set_opening_balance(account, {"entry_date": date(2026, 1, 1), "amount": 500}, None)
+    app = FastAPI()
+    app.include_router(router)
+    app.include_router(ownership_router)
+    app.dependency_overrides[get_current_user] = lambda: current
+    app.dependency_overrides[get_db] = lambda: db
+    path = f"/company-accounts/{account}/ledger-entries"
+    data = dict(entry_date="2026-01-02", category=category.name, amount=50, direction="expense", request_id=str(uuid4()))
+    link = dict(vehicle_type="aerial", vehicle_id=str(vehicle.id), nature="过路")
+    async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
+        for links in ([], [dict(link, vehicle_type="ordinary")], [dict(link, nature="工资")]):
+            invalid = await client.post(path, json=dict(data, vehicle_allocations=links))
+            assert invalid.status_code == 200 and invalid.json()["code"] != 0, invalid.text
+        assert (await service.get_ledger(account))["summary"]["balance"] == 500
+        response = (await client.post(path, json=dict(data, vehicle_allocations=[link]))).json()
+        assert response["code"] == 0
+        entry_id = response["data"]["id"]
+        edit = dict(data, vehicle_allocations=[dict(link, nature="维修")])
+        assert (await client.put(f"{path}/{entry_id}", json=edit)).json()["code"] == 0
+        history = (await client.get("/company-accounts/ledger", params={"vehicle_id": str(vehicle.id)})).json()["data"]
+        assert history["items"][0]["vehicle_allocations"][0]["nature"] == "维修"
+        await FinanceCategoryService(db).rename(category.id, "新名称")
+        refund = dict(data, request_id=str(uuid4()), direction="income", amount=10,
+                      vehicle_allocations=[dict(link, nature="退款", refund_of=entry_id)])
+        assert (await client.post(path, json=refund)).json()["code"] == 0
+        assert (await client.delete(f"{path}/{entry_id}")).json()["code"] != 0
+        result = await service.get_ledger(account, filters=dict(vehicle_id=vehicle.id, direction="income"))
+        assert result["summary"]["balance"] == 460
+        assert result["matched_summary"]["income_amount"] == 10
+        assert result["matched_summary"]["expense_amount"] == 0
+        assert len((await client.get("/finance/reconciliation/candidates")).json()["data"]) == 2
+        current.roles = viewer("vehicle:read").roles
+        for endpoint in ("/finance/vehicle-allocations", "/finance/reconciliation/candidates",
+                         "/company-accounts/ledger-options/vehicles"):
+            assert (await client.get(endpoint)).status_code == 403

@@ -19,7 +19,7 @@
       <el-table-column prop="driver_name" label="司机姓名" width="120" />
       <el-table-column label="是否员工" width="100">
         <template #default="{ row }">
-          <el-tag :type="row.is_external ? 'info' : 'success'" size="small">{{ row.is_external ? '外协' : '员工' }}</el-tag>
+          <el-tag :type="row.is_external ? 'info' : 'success'" size="small">{{ row.is_external ? '外协' : row.employee_id ? '员工' : '待核' }}</el-tag>
         </template>
       </el-table-column>
       <el-table-column prop="phone" label="手机号" width="130" />
@@ -69,9 +69,7 @@
         <el-form-item label="司机姓名" required>
           <el-input v-model="form.driver_name" />
         </el-form-item>
-        <el-form-item label="绑定员工">
-          <el-input v-model="form.employee_id" placeholder="员工ID（可选）" />
-        </el-form-item>
+        <el-form-item v-if="!form.is_external" label="绑定员工" :required="!editingId"><VehicleEmployeeSelect v-model="form.employee_id" :label="form.driver_name" @choose="form.driver_name = $event" /></el-form-item>
         <el-form-item label="手机号">
           <el-input v-model="form.phone" />
         </el-form-item>
@@ -92,7 +90,7 @@
           <el-date-picker v-model="form.license_expire_date" type="date" value-format="YYYY-MM-DDTHH:mm:ss" style="width: 100%" />
         </el-form-item>
         <el-form-item label="外协司机">
-          <el-switch v-model="form.is_external" />
+          <el-switch v-model="form.is_external" @change="form.employee_id = ''" />
         </el-form-item>
         <el-form-item label="备注">
           <el-input v-model="form.remark" type="textarea" :rows="2" />
@@ -107,6 +105,7 @@
 </template>
 
 <script setup lang="ts">
+import VehicleEmployeeSelect from "@/components/VehicleEmployeeSelect.vue"
 import { formatDate } from '@/utils/datetime'
 import { ref, reactive, computed, onMounted } from 'vue'
 import { ElMessage, ElMessageBox } from 'element-plus'
@@ -191,6 +190,10 @@ function handleEdit(row: VehicleDriverResponse) {
 }
 
 async function handleSave() {
+  if (!editingId.value && !form.is_external && !form.employee_id) {
+    ElMessage.warning('内部人员请选择员工，外协人员请开启外协选项')
+    return
+  }
   if (!form.driver_name) {
     ElMessage.warning('请填写司机姓名')
     return

@@ -65,7 +65,7 @@ export async function getVehicleUseRequests(params?: {
   status?: string
   requester_id?: string
 }): Promise<PaginatedData<VehicleUseRequestResponse>> {
-  return get<PaginatedData<VehicleUseRequestResponse>>('/vehicle-use-requests', { params })
+  return get<PaginatedData<VehicleUseRequestResponse>>('/vehicle-use-requests/', { params })
 }
 
 export async function getVehicleUseRequest(id: string): Promise<VehicleUseRequestResponse> {
@@ -73,7 +73,7 @@ export async function getVehicleUseRequest(id: string): Promise<VehicleUseReques
 }
 
 export async function createVehicleUseRequest(data: VehicleUseRequestCreateData): Promise<VehicleUseRequestResponse> {
-  return post<VehicleUseRequestResponse>('/vehicle-use-requests', data)
+  return post<VehicleUseRequestResponse>('/vehicle-use-requests/', data)
 }
 
 export async function updateVehicleUseRequest(id: string, data: VehicleUseRequestUpdateData): Promise<VehicleUseRequestResponse> {

@@ -439,15 +439,37 @@ async def list_expenditure(
     end_date: date | None = None,
     payment_account_id: UUID | None = None,
     account_unassigned: bool = False,
+    vehicle_type: Literal["ordinary", "aerial"] | None = None,
+    vehicle_id: UUID | None = None,
+    person_id: UUID | None = None,
+    ownership_month: str | None = None,
+    link_state: Literal["linked", "pending", "unlinked"] | None = None,
     outstanding_only: bool = False,
     date_status: Literal["all", "confirmed", "unverified"] = "all",
     db: AsyncSession = Depends(get_db),
     current_user: User = Depends(require_permission(PERM_EXPENSE_READ)),
 ):
     try:
-        filters = ExpenditureFilters(source_type, keyword, category, supplier_id,
-                                     document_id, start_date, end_date, date_status, payment_account_id,
-                                     account_unassigned, outstanding_only)
+        filters = ExpenditureFilters(
+            source_type,
+            keyword,
+            category,
+            supplier_id,
+            document_id,
+            start_date,
+            end_date,
+            date_status,
+            payment_account_id,
+            account_unassigned,
+            outstanding_only,
+            {
+                "vehicle_type": vehicle_type,
+                "vehicle_id": vehicle_id,
+                "person_id": person_id,
+                "ownership_month": ownership_month,
+                "link_state": link_state,
+            },
+        )
         view = "ledger" if request.url.path.endswith("/ledger") else "disbursements"
         return success(await ExpenditureService(db, current_user).list_records(view, page, page_size, filters))
     except PermissionError as exc:
@@ -666,7 +688,8 @@ async def create_expense(
 ):
     service = ExpenseService(db)
     try:
-        expense = await service.create_expense(data.model_dump(), current_user.id)
+        async with db.begin_nested():
+            expense = await service.create_expense(data.model_dump(), current_user.id)
     except ValueError as e:
         return {"code": 40001, "message": str(e), "data": None}
     await log_operation(db, current_user.id, current_user.real_name or current_user.username,
@@ -687,7 +710,10 @@ async def update_expense(
     service = ExpenseService(db)
     eid = UUID(expense_id)
     try:
-        expense = await service.update_expense(eid, data.model_dump(exclude_unset=True))
+        async with db.begin_nested():
+            expense = await service.update_expense(
+                eid, data.model_dump(exclude_unset=True)
+            )
     except ValueError as e:
         return {"code": 40001, "message": str(e), "data": None}
     await log_operation(db, current_user.id, current_user.real_name or current_user.username,

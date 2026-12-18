@@ -166,6 +166,11 @@ async def search_account_ledgers(
     end_date: date | None = None,
     direction: Literal["income", "expense"] | None = None,
     category: str | None = Query(default=None, max_length=64),
+    vehicle_type: Literal["ordinary", "aerial"] | None = None,
+    vehicle_id: UUID | None = None,
+    person_id: UUID | None = None,
+    ownership_month: str | None = None,
+    link_state: Literal["linked", "pending", "unlinked"] | None = None,
     amount_min: Decimal | None = Query(default=None, ge=Decimal("0")),
     amount_max: Decimal | None = Query(default=None, ge=Decimal("0")),
     page: int = Query(default=1, ge=1),
@@ -175,8 +180,24 @@ async def search_account_ledgers(
 ):
     try:
         result = await BankLedgerService(db, user).search_ledgers(
-            page, page_size,
-            filters=_bank_ledger_filters(keyword, start_date, end_date, direction, category, amount_min, amount_max),
+            page,
+            page_size,
+            filters=_bank_ledger_filters(
+                keyword,
+                start_date,
+                end_date,
+                direction,
+                category,
+                amount_min,
+                amount_max,
+            )
+            | {
+                "vehicle_type": vehicle_type,
+                "vehicle_id": vehicle_id,
+                "person_id": person_id,
+                "ownership_month": ownership_month,
+                "link_state": link_state,
+            },
             account_id=account_id,
         )
     except PermissionError as exc:
@@ -194,6 +215,11 @@ async def list_account_ledger(
     end_date: date | None = None,
     direction: Literal["income", "expense"] | None = None,
     category: str | None = Query(default=None, max_length=64),
+    vehicle_type: Literal["ordinary", "aerial"] | None = None,
+    vehicle_id: UUID | None = None,
+    person_id: UUID | None = None,
+    ownership_month: str | None = None,
+    link_state: Literal["linked", "pending", "unlinked"] | None = None,
     amount_min: Decimal | None = Query(default=None, ge=Decimal("0")),
     amount_max: Decimal | None = Query(default=None, ge=Decimal("0")),
     page: int = Query(default=1, ge=1),
@@ -203,8 +229,25 @@ async def list_account_ledger(
 ):
     try:
         result = await BankLedgerService(db, user).get_ledger(
-            account_id, page, page_size,
-            filters=_bank_ledger_filters(keyword, start_date, end_date, direction, category, amount_min, amount_max),
+            account_id,
+            page,
+            page_size,
+            filters=_bank_ledger_filters(
+                keyword,
+                start_date,
+                end_date,
+                direction,
+                category,
+                amount_min,
+                amount_max,
+            )
+            | {
+                "vehicle_type": vehicle_type,
+                "vehicle_id": vehicle_id,
+                "person_id": person_id,
+                "ownership_month": ownership_month,
+                "link_state": link_state,
+            },
         )
     except PermissionError as exc:
         raise HTTPException(403, str(exc)) from exc
@@ -247,9 +290,12 @@ async def create_account_ledger_entry(
     user=Depends(require_permission(PERM_COMPANY_ACCOUNT_LEDGER_CREATE)),
 ):
     try:
-        entry, created = await BankLedgerService(db, user).create_entry(
-            account_id, data.model_dump(), user.id,
-        )
+        async with db.begin_nested():
+            entry, created = await BankLedgerService(db, user).create_entry(
+                account_id,
+                data.model_dump(),
+                user.id,
+            )
     except ValueError as exc:
         return error(40001, str(exc))
     if created:
@@ -282,7 +328,12 @@ async def update_account_ledger_entry(
 ):
     try:
         service = BankLedgerService(db, user)
-        entry, before = await service.update_entry(account_id, entry_id, data.model_dump())
+        async with db.begin_nested():
+            entry, before = await service.update_entry(
+                account_id,
+                entry_id,
+                data.model_dump(exclude={"pending_reason"} - data.model_fields_set),
+            )
     except ValueError as exc:
         return error(40001, str(exc))
     await log_operation(

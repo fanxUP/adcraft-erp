@@ -1,4 +1,5 @@
 from app.schemas.common import ActionCapability, CoercedModel, StatusView
+from app.schemas.vehicle_finance import FinanceLinks
 from pydantic import BaseModel, Field, field_validator, model_validator
 from app.domain.payment_dates import require_payment_date
 from datetime import date, datetime
@@ -170,7 +171,7 @@ class StatementPaymentItem(CoercedModel):
     is_voided: bool
 
 
-class ExpenseCreate(BaseModel):
+class ExpenseCreate(FinanceLinks):
     payment_account_id: str | None = None
     category: str | None = None
     payment_method: str | None = None
@@ -217,7 +218,7 @@ class ExpenseCreate(BaseModel):
         return value
 
 
-class ExpenseUpdate(BaseModel):
+class ExpenseUpdate(FinanceLinks):
     payment_account_id: str | None = None
     category: str | None = None
     payment_method: str | None = None

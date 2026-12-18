@@ -51,7 +51,12 @@
                 <div v-if="row.locked" class="locked-note">{{ row.lock_reason || '金额已锁定' }}</div>
                 <div>已付 ¥{{ fmtVal(row.paid_amount) }} / 待付 ¥{{ fmtVal(row.remaining_amount) }}</div>
                 <div v-if="row.paid_at">最后付款：{{ row.paid_at.slice(0, 10) }}</div>
-                <el-button v-if="auth.can('salary:pay') && (!row.locked || row.expense_id) && row.payment_status && row.payment_status !== 'pending' && (row.remaining_amount || 0) > 0" text type="primary" size="small" @click="openPayment(row)">登记发放</el-button>
+                <div class="salary-row-actions">
+                  <el-button v-if="auth.can('salary:pay') && row.salary_id && row.payment_status && row.payment_status !== 'pending' && (row.remaining_amount || 0) > 0" text type="primary" size="small" @click="openPayment(row)">新增支付</el-button>
+                  <el-button v-if="auth.can('salary:pay') && row.salary_id && (row.remaining_amount || 0) > 0" text type="primary" size="small" @click="openClaim(row)">认领已有付款</el-button>
+                  <el-button v-if="auth.can('salary:read') && row.salary_id" text size="small" @click="openPaymentHistory(row)">付款历史</el-button>
+                  <el-button v-if="auth.can('salary:calculate') && row.salary_id" text size="small" @click="openAllocation(row)">成本分摊</el-button>
+                </div>
                 <el-button v-if="!row.locked && auth.can('salary:calculate') && row.payment_status === 'pending'" text type="primary" size="small" @click="savePayment(row, 'calculated')">确认金额</el-button>
                 <router-link v-if="row.expense_id && auth.can('expense:read')" :to="'/expenses?expense_id=' + row.expense_id">查看支出 / 付款</router-link>
               </td>
@@ -81,6 +86,33 @@
       </el-form>
       <template #footer><el-button @click="showPayment=false">取消</el-button><el-button type="primary" :loading="paying" @click="submitPayment">确认发放</el-button></template>
     </el-dialog>
+    <SalaryPaymentClaimDialog v-model="claimDialog" :salary-id="claimSalaryId" @completed="fetchGrid" />
+    <el-dialog v-model="historyDialog" title="工资付款历史" width="min(760px, 94vw)" :close-on-click-modal="false">
+      <el-descriptions v-if="paymentHistory" :column="3" border size="small" style="margin-bottom:16px">
+        <el-descriptions-item label="员工">{{ paymentHistory.employee_name }}</el-descriptions-item>
+        <el-descriptions-item label="所属月">{{ paymentHistory.month }}</el-descriptions-item>
+        <el-descriptions-item label="实发工资">¥{{ fmtVal(paymentHistory.net_salary) }}</el-descriptions-item>
+        <el-descriptions-item label="累计已付">¥{{ fmtVal(paymentHistory.summary.paid_amount) }}</el-descriptions-item>
+        <el-descriptions-item label="剩余可付">¥{{ fmtVal(paymentHistory.summary.remaining_amount) }}</el-descriptions-item>
+        <el-descriptions-item label="状态">{{ paymentLabel(paymentHistory.summary.status) }}</el-descriptions-item>
+      </el-descriptions>
+      <el-table v-loading="historyLoading" :data="paymentHistory?.payments || []" stripe>
+        <el-table-column label="类型" width="140">
+          <template #default="{ row }">{{ row.kind === 'historical_claim' ? '历史流水认领' : '系统新增支付' }}</template>
+        </el-table-column>
+        <el-table-column label="日期" prop="paid_at" min-width="150" />
+        <el-table-column label="金额" width="120" align="right"><template #default="{ row }">¥{{ fmtVal(row.amount) }}</template></el-table-column>
+        <el-table-column label="状态" width="100"><template #default="{ row }">{{ row.status === 'voided' ? '已撤销' : '有效' }}</template></el-table-column>
+        <el-table-column label="说明" prop="remark" min-width="180" show-overflow-tooltip />
+        <el-table-column v-if="auth.can('salary:pay')" label="操作" width="100" fixed="right">
+          <template #default="{ row }">
+            <el-button v-if="row.kind === 'historical_claim' && row.status === 'active'" text type="danger" size="small" @click="voidSalaryClaim(row.id)">撤销认领</el-button>
+          </template>
+        </el-table-column>
+      </el-table>
+      <template #footer><el-button @click="historyDialog = false">关闭</el-button></template>
+    </el-dialog>
+    <SalaryCostAllocationDialog v-model="allocationDialog" :salary-id="allocationSalaryId" @saved="fetchGrid" />
     <!-- 指标设置 Dialog -->
     <el-dialog v-model="showItems" title="工资指标设置（每列一个公式）" width="820px" top="4vh" :close-on-click-modal="false">
       <div class="items-help">
@@ -189,7 +221,14 @@
 
 <script setup lang="ts">
 import PaymentAccountSelect from '@/components/payments/PaymentAccountSelect.vue'
-import { registerSalaryPayment } from '@/api/salaries'
+import SalaryPaymentClaimDialog from '@/components/SalaryPaymentClaimDialog.vue'
+import SalaryCostAllocationDialog from '@/components/SalaryCostAllocationDialog.vue'
+import {
+  registerSalaryPayment,
+  getSalaryPaymentHistory,
+  voidSalaryPaymentClaim,
+  type SalaryPaymentHistory,
+} from '@/api/salaries'
 
 import { useDepartments } from '@/composables/useDepartments'
 useDepartments()
@@ -254,6 +293,13 @@ const payRow = ref<SalaryGridRow | null>(null)
 const payMonth = ref('')
 const payKey = ref('')
 const payForm = ref({ amount: 0, paid_at: '', payment_account_id: '', payment_method: '转账支付' })
+const claimDialog = ref(false)
+const claimSalaryId = ref<string | null>(null)
+const historyDialog = ref(false)
+const historyLoading = ref(false)
+const paymentHistory = ref<SalaryPaymentHistory | null>(null)
+const allocationDialog = ref(false)
+const allocationSalaryId = ref<string | null>(null)
 const paymentLabel = (status: string | null) => ({ pending: '待确认', calculated: '待发放', partial: '部分发放', paid: '已发放' })[status || 'pending'] || status
 function openPayment(row: SalaryGridRow) {
   payRow.value = row
@@ -271,6 +317,47 @@ async function submitPayment() {
     showPayment.value = false
     await fetchGrid()
   } finally { paying.value = false }
+}
+
+function openClaim(row: SalaryGridRow) {
+  if (!row.salary_id) return
+  claimSalaryId.value = row.salary_id
+  claimDialog.value = true
+}
+
+async function openPaymentHistory(row: SalaryGridRow) {
+  if (!row.salary_id) return
+  historyDialog.value = true
+  historyLoading.value = true
+  try {
+    paymentHistory.value = await getSalaryPaymentHistory(row.salary_id)
+  } finally {
+    historyLoading.value = false
+  }
+}
+
+async function voidSalaryClaim(claimId: string) {
+  try {
+    const response = await ElMessageBox.prompt('撤销认领不会删除或冲销原银行流水，请填写原因。', '撤销工资认领', {
+      confirmButtonText: '确认撤销',
+      cancelButtonText: '返回',
+      inputPlaceholder: '请输入撤销原因',
+      inputValidator: (value) => !!value?.trim() || '请填写撤销原因',
+    })
+    await voidSalaryPaymentClaim(claimId, { request_id: crypto.randomUUID(), reason: response.value.trim() })
+    ElMessage.success('工资认领已撤销，银行流水已保留')
+    if (paymentHistory.value) {
+      const salaryId = paymentHistory.value.salary_id
+      paymentHistory.value = await getSalaryPaymentHistory(salaryId)
+    }
+    await fetchGrid()
+  } catch { /* 用户取消或请求拦截器已提示 */ }
+}
+
+function openAllocation(row: SalaryGridRow) {
+  if (!row.salary_id) return
+  allocationSalaryId.value = row.salary_id
+  allocationDialog.value = true
 }
 
 /* ====== 支付状态 ====== */
@@ -542,6 +629,7 @@ onMounted(() => fetchGrid())
 
 <style scoped>
 .locked-note { font-size: 12px; color: var(--ad-text-secondary); }
+.salary-row-actions { display: flex; flex-wrap: wrap; justify-content: center; gap: 0 6px; }
 .sheet-wrapper { overflow-x: auto; overflow-y: auto; max-height: calc(100vh - 300px); border: 1px solid var(--ad-border); border-radius: 4px; background: var(--ad-card); padding-bottom: 14px; }
 .sal-sheet { width: 100%; border-collapse: separate; border-spacing: 0; font-size: 15px; white-space: nowrap; }
 .sal-sheet th, .sal-sheet td { border: 2px solid var(--ad-border); padding: 5px 6px; }

@@ -29,6 +29,9 @@
 
     <template v-else>
     <el-form class="bank-ledger-search" @submit.prevent="applyLedgerSearch">
+      <OwnershipFilters v-model="ownershipFilters" />
+      <el-button @click="exportLedger">导出已筛选流水</el-button><VehicleReconciliation />
+      <VehicleMatches />
       <div class="bank-ledger-search-scope">搜索范围：<strong>{{ searchScopeLabel }}</strong></div>
       <div class="bank-ledger-search-row">
         <el-form-item label="关键词">
@@ -105,6 +108,7 @@
               <el-table-column label="对方户名" min-width="145" show-overflow-tooltip>
                 <template #default="{ row }">{{ row.counterparty_name || '—' }}</template>
               </el-table-column>
+              <el-table-column label="车辆及人员归属" min-width="205" show-overflow-tooltip><template #default="{row}">{{row.link_state ? description(row) : ''}}</template></el-table-column>
               <el-table-column prop="category" label="分类" min-width="110" show-overflow-tooltip>
                 <template #default="{ row }">{{ row.category || '—' }}</template>
               </el-table-column>
@@ -135,6 +139,14 @@
                 <template #default="{ row }">
                   <div class="ledger-row-actions">
                     <el-button text type="primary" @click="showAccountLedger(row.account_id)">查看账户</el-button>
+                    <el-button
+                      v-if="canClaimSalary && row.entry_type === 'manual' && row.expense_amount > 0"
+                      text type="primary" @click="openSalaryClaim(row.id)"
+                    >认领工资</el-button>
+                    <el-button
+                      v-if="canMatchAerialReceipt && row.entry_type === 'manual' && row.income_amount > 0"
+                      text type="warning" @click="openAerialReceiptMatch(row.id)"
+                    >匹配高空作业</el-button>
                     <el-button v-if="canOpenCashSource(row)" text type="primary" @click="openCashSource(row)">查看来源</el-button>
                     <el-button v-if="row.receipt_linked && canReadBankReceipt" text type="primary" @click="openReceivables(row.id)">查看应收</el-button>
                     <el-button v-if="row.receipt_linked && canUnlinkBankReceipt" text type="danger" :disabled="mutating" @click="cancelReceiptAssociation(row.id)">取消关联</el-button>
@@ -215,6 +227,7 @@
               <el-table-column label="对方户名" min-width="145" show-overflow-tooltip>
                 <template #default="{ row }">{{ isLedgerSummaryRow(row) ? '' : row.counterparty_name || '—' }}</template>
               </el-table-column>
+              <el-table-column label="车辆及人员归属" min-width="205" show-overflow-tooltip><template #default="{row}">{{row.link_state ? description(row) : ''}}</template></el-table-column>
               <el-table-column prop="category" label="分类" min-width="110" show-overflow-tooltip>
                 <template #default="{ row }">{{ isLedgerSummaryRow(row) ? '' : row.category || '—' }}</template>
               </el-table-column>
@@ -246,6 +259,14 @@
               <el-table-column label="操作" width="205" fixed="right">
                 <template #default="{ row }">
                   <div v-if="row.entry_type === 'manual'" class="ledger-row-actions">
+                    <el-button
+                      v-if="canClaimSalary && row.expense_amount > 0"
+                      text type="primary" :disabled="mutating" @click="openSalaryClaim(row.id)"
+                    >认领工资</el-button>
+                    <el-button
+                      v-if="canMatchAerialReceipt && row.income_amount > 0"
+                      text type="warning" :disabled="mutating" @click="openAerialReceiptMatch(row.id)"
+                    >匹配高空作业</el-button>
                     <el-button v-if="row.income_amount > 0 && row.category === MAIN_BUSINESS_INCOME && canReadBankReceipt" text type="primary" @click="openReceivables(row.id)">
                       {{ row.receipt_linked ? '查看应收' : '去关联' }}
                     </el-button>
@@ -391,6 +412,7 @@
             </el-form-item>
           </el-col>
         </el-row>
+        <FinanceOwnership v-if="entryPurpose==='manual'" v-model="ownership" :category="financeCategories.find(c=>c.name===entryForm.category)" />
         <el-form-item label="摘要（选填）" prop="summary">
           <el-input v-model="entryForm.summary" maxlength="255" placeholder="自行填写；不填写则留空" />
         </el-form-item>
@@ -467,10 +489,40 @@
         <el-button type="primary" :loading="mutating" @click="submitEntry">{{ entryEditingId ? '保存修改' : entryPurpose === 'receipt' ? '登记收款' : entryPurpose === 'project_cost' ? '登记付款' : '登记流水' }}</el-button>
       </template>
     </el-dialog>
+    <SalaryPaymentClaimDialog
+      v-model="salaryClaimVisible"
+      :bank-entry-id="salaryClaimEntryId"
+      @completed="loadLedger"
+    />
+    <AerialReceiptMatchDialog
+      v-model="aerialReceiptMatchVisible"
+      :bank-entry-id="aerialReceiptBankEntryId"
+      @completed="loadLedger"
+    />
   </AppPage>
 </template>
 
 <script setup lang="ts">
+import VehicleMatches from '@/components/payments/VehicleMatches.vue'
+import FinanceOwnership from '@/components/payments/FinanceOwnership.vue'
+import {draft,payload as linkPayload} from '@/api/vehicleFinance'
+const ownership=ref(draft())
+import OwnershipFilters from '@/components/payments/OwnershipFilters.vue'
+import {description,type Filters} from '@/api/vehicleFinance'
+const ownershipFilters=ref<Filters>({})
+import VehicleReconciliation from './VehicleReconciliation.vue'
+import {download} from '@/api/vehicleFinance'
+async function exportLedger(){
+  const filters={...appliedFilters.value}
+  if(!isAllAccountsScope.value)filters.account_id=activeAccountId.value
+  const data:unknown[][]=[['日期','账户','流水 ID','分类','收入','支出','车辆及人员归属']]
+  for(let i=1;;i++){
+    const r=await searchBankLedgers({...filters,page:i,page_size:200})
+    for(const row of r.items)data.push([row.entry_date,row.account_label,row.id,row.category,row.income_amount,row.expense_amount,description(row)])
+    if(i*200>=r.total)break
+  }
+  download('台账筛选结果',data)
+}
 import { computed, onMounted, reactive, ref, shallowRef, watch } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import { ElMessage, ElMessageBox, type FormInstance } from 'element-plus'
@@ -507,11 +559,13 @@ import { expenditureSourceTarget } from '@/utils/expenditure'
 import { formatMoney } from '@/utils/format'
 import { confirmBankReceiptUnlink } from '@/utils/bankReceiptUnlink'
 import ExpenditureTable from '@/components/payments/ExpenditureTable.vue'
+import SalaryPaymentClaimDialog from '@/components/SalaryPaymentClaimDialog.vue'
+import AerialReceiptMatchDialog from '@/components/aerial/AerialReceiptMatchDialog.vue'
 
 const INTERNAL_TRANSFER_CATEGORY = '内部账户调拨'
 const MAIN_BUSINESS_INCOME = '主营业务收入'
 const INCOME_CATEGORIES = [
-  MAIN_BUSINESS_INCOME, '其他业务收入', '高空作业车', '其他收入', '利息收入',
+  MAIN_BUSINESS_INCOME, '其他业务收入', '其他收入', '利息收入',
   '借款', '张江', '投标保证金', '过账', INTERNAL_TRANSFER_CATEGORY,
 ]
 const ALL_ACCOUNTS_SCOPE = '__all_accounts__'
@@ -532,6 +586,8 @@ const auth = useAuthStore()
 const route = useRoute()
 const router = useRouter()
 const canReadPayments = computed(() => auth.can('expense:read'))
+const canClaimSalary = computed(() => auth.can('salary:pay'))
+const canMatchAerialReceipt = computed(() => auth.canAll(['aerial:finance', 'company_account:ledger_read']))
 const canReadAccounts = computed(() => auth.canAll(['company_account:read', 'expense:read', 'company_account:ledger_read']))
 const canReadBankReceipt = computed(() => auth.canAll(['payment:read', 'company_account:ledger_read']))
 const canUnlinkBankReceipt = computed(() => canReadBankReceipt.value && auth.can('payment:void'))
@@ -567,6 +623,18 @@ function openCashSource(row: BankLedgerRow) {
 const canCreateEntry = computed(() => auth.can('company_account:ledger_create'))
 const canCreateProjectCost = computed(() => auth.canAll(['company_account:select', 'expense:create']))
 const canSetOpeningBalance = computed(() => auth.can('company_account:opening_balance_set'))
+const salaryClaimVisible = ref(false)
+const salaryClaimEntryId = ref<string | null>(null)
+const aerialReceiptMatchVisible = ref(false)
+const aerialReceiptBankEntryId = ref<string | null>(null)
+function openSalaryClaim(entryId: string) {
+  salaryClaimEntryId.value = entryId
+  salaryClaimVisible.value = true
+}
+function openAerialReceiptMatch(entryId: string) {
+  aerialReceiptBankEntryId.value = entryId
+  aerialReceiptMatchVisible.value = true
+}
 const accounts = shallowRef<CompanyAccount[]>([])
 const allCompanyAccounts = shallowRef<CompanyAccount[]>([])
 const accountsLoading = ref(true)
@@ -638,7 +706,7 @@ const categoryOptions = computed(() => {
       .map(category => category.name)
       .filter(category => category !== INTERNAL_TRANSFER_CATEGORY)
   }
-  if (entryForm.direction === 'income') return INCOME_CATEGORIES
+  if (entryForm.direction === 'income') return Array.from(new Set([...INCOME_CATEGORIES,...financeCategories.value.filter(c=>c.vehicle_required).map(c=>c.name)]))
   return Array.from(new Set([
     ...financeCategories.value.map(category => category.name),
     INTERNAL_TRANSFER_CATEGORY,
@@ -712,6 +780,7 @@ function showAccountLedger(accountId: string) {
 function buildLedgerSearchFilters(includeAccount: boolean): BankLedgerSearchFilters {
   const [start_date, end_date] = searchDraft.date_range ?? []
   const filters: BankLedgerSearchFilters = {
+    ...ownershipFilters.value,
     keyword: searchDraft.keyword.trim() || undefined,
     start_date,
     end_date,
@@ -734,6 +803,7 @@ function applyLedgerSearch() {
 }
 
 function clearLedgerSearch() {
+  ownershipFilters.value={}
   Object.assign(searchDraft, {
     keyword: '', date_range: null, direction: '', category: '',
     amount_min: null, amount_max: null, account_id: '',
@@ -755,6 +825,10 @@ async function loadAccounts() {
       ?? accounts.value.find(account => account.is_default && account.is_active)
       ?? accounts.value.find(account => account.is_active) ?? accounts.value[0]
     if (firstAccount) selectAccount(firstAccount.id)
+    if (typeof route.query.entry_date === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(route.query.entry_date)) {
+      searchDraft.date_range = [route.query.entry_date, route.query.entry_date]
+      applyLedgerSearch()
+    }
   } catch {
     accountsError.value = true
   } finally {
@@ -895,6 +969,7 @@ function openEditEntry(account: CompanyAccount, row: BankLedgerRow) {
   entryForm.counterparty_account = row.counterparty_account || ''
   entryForm.counterparty_name = row.counterparty_name || ''
   entryForm.counterparty_supplier_id = row.counterparty_supplier_id || ''
+  ownership.value=draft(row)
   entryForm.category = row.category || ''
   entryForm.project_name = row.project_name || ''
   entryForm.department = row.department || ''
@@ -948,6 +1023,7 @@ async function deleteManualEntry(account: CompanyAccount, row: BankLedgerRow) {
 }
 
 function resetEntryForm() {
+  ownership.value=draft()
   returnToReceivables.value = false
   entryEditingId.value = ''
   entryBalanceSnapshot.value = null
@@ -1056,6 +1132,7 @@ async function submitEntry() {
     if (!await entryFormRef.value?.validate().catch(() => false)) return
     if (entryForm.amount === null || entryForm.amount <= 0) return
     const manualPayload: BankLedgerEntryUpdate = {
+      ...linkPayload(ownership.value),
       entry_date: entryForm.entry_date,
       direction: entryForm.direction,
       amount: entryForm.amount,

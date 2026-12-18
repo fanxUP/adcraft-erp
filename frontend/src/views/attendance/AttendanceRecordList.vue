@@ -12,6 +12,7 @@
       </div></template>
     </PageHeader></template>
     <HrSectionNav group="attendance" />
+    <BusinessAttendanceEvidence />
 
     <!-- 汇总卡片 -->
     <el-row :gutter="12" style="margin-bottom:16px">
@@ -147,6 +148,7 @@ import { useDepartments } from '@/composables/useDepartments'
 const { departmentLabel: deptLabel } = useDepartments()
 import { useAuthStore } from '@/stores/auth'
 import HrSectionNav from '@/components/hr/HrSectionNav.vue'
+import BusinessAttendanceEvidence from '@/components/attendance/BusinessAttendanceEvidence.vue'
 const auth = useAuthStore()
 
 import { Printer } from '@element-plus/icons-vue'

@@ -1,8 +1,8 @@
 <template>
   <AppPage flush>
-    <template #header><PageHeader title="高空作业考勤表" description="按车辆或人员查看出车、趟数、收款和利润明细。">
+    <template #header><PageHeader title="高空作业考勤表" description="按车辆或人员汇总作业。毛利按实收扣除工资、登记垫付和直接车费计算。">
       <template #actions><div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap">
-        <el-radio-group v-model="targetType" @change="fetchData">
+        <el-radio-group v-model="targetType">
           <el-radio-button value="vehicle">车辆</el-radio-button>
           <el-radio-button value="personnel">人员</el-radio-button>
         </el-radio-group>
@@ -103,7 +103,7 @@
       <el-form :model="form" label-width="110px">
         <el-form-item :label="targetType === 'vehicle' ? '车辆' : '人员'" v-if="!isEditing" required>
           <el-select v-model="form.vehicle_id" v-if="targetType === 'vehicle'" placeholder="选择车辆" filterable style="width:100%">
-            <el-option v-for="v in vehicles" :key="v.id" :label="v.plate_number + ' ' + v.vehicle_name" :value="v.id" />
+            <el-option v-for="v in selectableVehicles" :key="v.id" :label="v.name" :value="v.id" />
           </el-select>
           <el-select v-else v-model="form.personnel_id" placeholder="选择人员" filterable style="width:100%">
             <el-option v-for="p in personnel" :key="p.id" :label="p.name" :value="p.id" />
@@ -139,6 +139,7 @@
 </template>
 
 <script setup lang="ts">
+import { vehicleRoster } from "@/utils/aerialAttendance"
 import { ref, computed, onMounted, watch } from "vue"
 import { ElMessage } from "element-plus"
 import {
@@ -206,6 +207,7 @@ const statusOptions = computed(() => {
 })
 
 interface AttRow {
+  readOnly: boolean
   id: string
   name: string
   sub: string
@@ -214,8 +216,13 @@ interface AttRow {
   summary: { workDays: number; trips: number; receivable: number; received: number; profit: number }
 }
 
+const vehicleRows = computed(() => vehicleRoster(vehicles.value, ledgers.value, attendanceRecords.value))
+const selectableVehicles = computed(() => vehicleRows.value.filter(row => !row.readOnly))
+
 const matrix = computed<AttRow[]>(() => {
-  const rowsList: Array<AerialVehicle | AerialPersonnel> = targetType.value === "vehicle" ? vehicles.value : personnel.value
+  const rowsList = targetType.value === "vehicle"
+    ? vehicleRows.value.map(row => ({ ...row, sub: row.readOnly ? "历史只读" : "" }))
+    : personnel.value.map(p => ({ id: p.id, name: p.name, sub: personnelTypeLabel(p.personnel_type || ""), readOnly: false }))
   const keyOf = (r: AerialAttendanceRecord | AerialLedger) => targetType.value === "vehicle"
     ? (r as AerialAttendanceRecord).vehicle_id || (r as AerialLedger).aerial_vehicle_id
     : (r as AerialAttendanceRecord).personnel_id || (r as AerialLedger).personnel_id
@@ -241,14 +248,7 @@ const matrix = computed<AttRow[]>(() => {
   }
 
   const out: AttRow[] = []
-  for (const ent of rowsList) {
-    const id = ent.id
-    const name = targetType.value === "vehicle"
-      ? `${(ent as AerialVehicle).plate_number} ${(ent as AerialVehicle).vehicle_name}`
-      : (ent as AerialPersonnel).name
-    const sub = targetType.value === "vehicle"
-      ? ""
-      : personnelTypeLabel((ent as AerialPersonnel).personnel_type || "")
+  for (const { id, name, sub, readOnly } of rowsList) {
     const daysRec = attMap[id] || {}
     const lmap = ledgerBy[id] || {}
     const dayTripCounts: Record<number, number> = {}
@@ -262,10 +262,10 @@ const matrix = computed<AttRow[]>(() => {
       for (const lg of list) {
         summary.receivable += Number(lg.receivable_amount || 0)
         summary.received += Number(lg.received_amount || 0)
-        summary.profit += Number(lg.gross_profit || 0)
+        summary.profit = Math.round((summary.profit + Number(lg.gross_profit || 0)) * 100) / 100
       }
     }
-    out.push({ id, name, sub, days: daysRec, dayTripCounts, summary })
+    out.push({ id, name, sub, readOnly, days: daysRec, dayTripCounts, summary })
   }
   return out
 })
@@ -349,28 +349,40 @@ async function fetchAll<T>(fetcher: (p: AerialQueryParams) => Promise<PaginatedD
   return out
 }
 
+let requestId = 0
 async function fetchData() {
+  const request = ++requestId
+  const type = targetType.value
   if (!curMonth.value) curMonth.value = `${today.getFullYear()}-${String(today.getMonth() + 1).padStart(2, "0")}`
   loading.value = true
   try {
-    const { date_from, date_to } = getMonthDateRange(curMonth.value)
-    if (targetType.value === "vehicle") {
-      vehicles.value = await fetchAll<AerialVehicle>(getAerialVehicles, { status: "active" })
-    } else {
-      personnel.value = await fetchAll<AerialPersonnel>(getAerialPersonnel, { status: "active" })
-    }
-    const attRes = await getAerialAttendance({ target_type: targetType.value, date_from, date_to, page: 1, page_size: 2000 })
-    attendanceRecords.value = attRes?.items || []
-    ledgers.value = await fetchAll<AerialLedger>(getAerialLedgers, { date_from, date_to })
+    const dates = getMonthDateRange(curMonth.value)
+    const [fleet, staff, records, jobs] = await Promise.all([
+      type === "vehicle" ? fetchAll<AerialVehicle>(getAerialVehicles, {}) : [],
+      type === "personnel" ? fetchAll<AerialPersonnel>(getAerialPersonnel, { status: "active" }) : [],
+      fetchAll<AerialAttendanceRecord>(getAerialAttendance, { target_type: type, ...dates }),
+      fetchAll<AerialLedger>(getAerialLedgers, dates),
+    ])
+    if (request !== requestId) return
+    vehicles.value = fleet
+    personnel.value = staff
+    attendanceRecords.value = records
+    ledgers.value = jobs
   } catch (e: unknown) {
+    if (request !== requestId) return
+    vehicles.value = []
+    personnel.value = []
+    attendanceRecords.value = []
+    ledgers.value = []
     ElMessage.error(getErrorMessage(e))
   } finally {
-    loading.value = false
+    if (request === requestId) loading.value = false
   }
 }
 
 /* ====== cell click ====== */
 function handleCellClick(row: AttRow, d: number) {
+  if (row.readOnly) return
   const { year, month } = yearMonth.value
   const dateStr = `${year}-${String(month).padStart(2, "0")}-${String(d).padStart(2, "0")}`
   const rec = row.days[d]

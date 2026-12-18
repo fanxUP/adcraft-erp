@@ -1,3 +1,4 @@
+import type { VehicleMatchBalance } from './vehicleFinance'
 import { get, post, patch, del, apiClient } from './index'
 import type { PaginatedData } from '@/types/api'
 
@@ -33,6 +34,7 @@ export type AerialVehicleCreate = Pick<AerialVehicle, 'plate_number' | 'vehicle_
 export type AerialVehicleUpdate = Partial<Omit<AerialVehicle, 'id' | 'created_at' | 'updated_at'>>
 
 export interface AerialPersonnel {
+  employee_id?: string | null
   id: string
   name: string
   phone?: string
@@ -97,6 +99,9 @@ export interface AerialLedger {
   abnormal_description?: string
   remark?: string
   created_at?: string
+  stored_gross_profit?: number
+  stored_estimated_profit?: number
+  detail_differences?: AmountDifference[]
   // detail fields
   planned_start_time?: string
   planned_end_time?: string
@@ -108,6 +113,18 @@ export interface AerialLedger {
   invoice_required?: boolean
   invoice_status?: string
   created_by?: string
+  participants?: AerialLedgerParticipant[]
+}
+
+export interface AerialLedgerParticipant {
+  id?: string
+  personnel_id: string
+  name?: string
+  role: 'operator' | 'driver' | 'assistant' | 'technician'
+  work_start_time?: string | null
+  work_end_time?: string | null
+  allowance_basis?: JsonObject | null
+  employee_id?: string | null
 }
 
 export type AerialLedgerCreate = Pick<
@@ -117,9 +134,11 @@ export type AerialLedgerCreate = Pick<
   Partial<Omit<AerialLedger, 'id' | 'ledger_no' | 'created_at'>>
 export type AerialLedgerUpdate = Partial<Omit<AerialLedger, 'id' | 'ledger_no' | 'created_at'>>
 
-export interface AerialPersonnelExpense {
+export interface AerialPersonnelExpense extends VehicleMatchBalance {
   id: string
   ledger_id: string
+  ledger_no?: string
+  plate_number?: string
   expense_date: string
   personnel_id: string
   name?: string
@@ -147,6 +166,8 @@ export interface AerialPersonnelWage {
   wage_month?: string
   personnel_id: string
   name?: string
+  employee_id?: string | null
+  is_internal_personnel?: boolean
   wage_type: string
   base_wage: number
   trip_wage: number
@@ -164,11 +185,12 @@ export interface AerialPersonnelWage {
 export type AerialPersonnelWageCreate = Pick<AerialPersonnelWage, 'personnel_id'> &
   Partial<Omit<AerialPersonnelWage, 'id' | 'created_at'>>
 
-export interface AerialVehicleCost {
+export interface AerialVehicleCost extends VehicleMatchBalance {
   id: string
   aerial_vehicle_id: string
   plate_number?: string
   ledger_id?: string
+  ledger_no?: string
   cost_date: string
   cost_type: string
   amount: number
@@ -244,6 +266,7 @@ export interface AerialSummary {
   reimbursements: number
   vehicle_costs: number
   gross_profit: number
+  estimated_profit?: number
   avg_trip_revenue?: number
   avg_trip_cost?: number
   avg_trip_profit?: number
@@ -277,8 +300,9 @@ export interface AerialReimbursementsReport {
 
 export interface AerialCostReportItem {
   cost_type: string
-  total_amount: number
-  count: number
+  total: number
+  pending: number
+  independent: number
 }
 
 export interface AerialPersonnelSummaryItem {
@@ -365,10 +389,108 @@ export interface AerialSettlement {
   remark?: string
   created_by?: string
   created_at?: string
+  is_voided?: boolean
+  reversal_reason?: string | null
+  receipt_matches?: AerialSettlementReceiptMatch[]
+}
+
+export interface AerialSettlementReceiptMatch {
+  id: string
+  bank_entry_id: string
+  amount: number
+  refunded_amount?: number
+  net_amount?: number
+  mode: 'created_settlement' | 'linked_settlement'
+  status: 'active' | 'reversed'
+  reason: string
+  reversal_reason?: string | null
+  refunds?: Array<{ id: string; refund_entry_id: string; amount: number; reason: string; created_at?: string | null }>
+}
+
+export interface AerialReceiptSource {
+  id: string; entry_date: string; amount: string; matched_amount: string; available_amount: string
+  category?: string | null; counterparty_name?: string | null; summary?: string | null
+  account_name: string; account_type: string; order_id?: string | null
+  payment_id?: string | null; payment_no?: string | null; payment_method?: string | null
+}
+
+export interface AerialReceiptMatchPreview {
+  bank_entry: { id: string | null; entry_date: string; amount: string; matched_amount: string; available_amount: string; category?: string | null; counterparty_name?: string | null; summary?: string | null; order_id?: string | null; payment_no?: string | null; account_name?: string | null }
+  allocations: Array<{ ledger_id: string; ledger_no: string; work_date: string; customer_name?: string | null; amount: string; target_available: string; remaining_after: string; settlement_id?: string | null; mode: 'created_settlement' | 'linked_settlement' }>
+  total_requested: string; cash_remaining_after: string; version: string; warning: string
 }
 
 export const getAerialLedgerSettlements = (id: string) =>
   get<AerialSettlement[]>(`/aerial/ledgers/${id}/settlements`)
+
+export const getAerialReceiptSources = (params: { keyword?: string; date_from?: string; date_to?: string; entry_id?: string; limit?: number }) =>
+  get<AerialReceiptSource[]>('/aerial/receipt-matches/sources', { params })
+
+export const previewAerialReceiptMatch = (data: { bank_entry_id: string; allocations: Array<{ ledger_id: string; amount: string; settlement_id?: string }> }) =>
+  post<AerialReceiptMatchPreview>('/aerial/receipt-matches/preview', data)
+
+export const createAerialReceiptMatch = (data: { bank_entry_id: string; allocations: Array<{ ledger_id: string; amount: string; settlement_id?: string }>; request_id: string; version: string; reason: string }) =>
+  post<{ request_id: string; idempotent: boolean; matches: AerialSettlementReceiptMatch[] }>('/aerial/receipt-matches', data)
+
+export interface AerialReceiptNewPreviewInput {
+  account_id: string
+  entry_date: string
+  amount: string
+  allocations: Array<{ ledger_id: string; amount: string }>
+}
+
+export const previewNewAerialReceipt = (data: AerialReceiptNewPreviewInput) =>
+  post<AerialReceiptMatchPreview>('/aerial/receipt-matches/new/preview', data)
+
+export const createNewAerialReceipt = (data: AerialReceiptNewPreviewInput & {
+  request_id: string
+  version: string
+  reason: string
+  counterparty_name?: string
+  summary: string
+}) => post<{
+  bank_entry_id: string
+  bank_entry_created?: boolean
+  idempotent: boolean
+  matches: AerialSettlementReceiptMatch[]
+}>('/aerial/receipt-matches/new', data)
+
+export const previewAerialReceiptRefund = (matchId: string, data: {
+  account_id: string; entry_date: string; amount: string
+}) => post<{
+  original_bank_entry_id: string
+  receipt_match_id: string
+  ledger_id: string
+  ledger_no: string
+  settlement_id: string
+  original_amount: string
+  already_refunded: string
+  maximum_refund: string
+  refund_amount: string
+  account_name: string
+  entry_date: string
+  version: string
+  warning: string
+}>(`/aerial/receipt-matches/${matchId}/refund-preview`, data)
+
+export const registerAerialReceiptRefund = (matchId: string, data: {
+  account_id: string
+  entry_date: string
+  amount: string
+  request_id: string
+  version: string
+  reason: string
+  counterparty_name?: string
+  summary: string
+}) => post<{
+  refund: { id: string; refund_entry_id: string; amount: string; reason: string }
+  refund_entry_id: string
+  bank_entry_created?: boolean
+  idempotent: boolean
+}>(`/aerial/receipt-matches/${matchId}/refund`, data)
+
+export const reverseAerialReceiptMatch = (id: string, reason: string) =>
+  post<{ match: AerialSettlementReceiptMatch; idempotent: boolean }>(`/aerial/receipt-matches/${id}/reverse`, { reason })
 
 export const deleteAerialLedgerSettlement = (ledgerId: string, settlementId: string) =>
   del(`/aerial/ledgers/${ledgerId}/settlements/${settlementId}`)
@@ -679,3 +801,32 @@ export const confirmAerialAgentDraft = (id: string, adjustments?: JsonObject) =>
 
 export const rejectAerialAgentDraft = (id: string, reason?: string) =>
   post<AerialAgentActionResult>(`/aerial/agent/drafts/${id}/reject`, { reason })
+
+
+interface AmountDifference {
+  field: string
+  label: string
+  stored: number
+  detail: number
+  count: number
+}
+
+interface ProfitCheckRow {
+  id: string
+  ledger_no: string
+  before: Pick<AerialLedger, 'gross_profit' | 'estimated_profit'>
+  after: Pick<AerialLedger, 'gross_profit' | 'estimated_profit'>
+  detail_differences: AmountDifference[]
+}
+
+export interface ProfitPreview {
+  formula_version: string
+  snapshot_sha256: string
+  items: ProfitCheckRow[]
+  conflicts: ProfitCheckRow[]
+  estimated_delta: number
+  estimated_after: number
+  gross_after: number
+}
+
+export const previewAerialProfits = () => post<ProfitPreview>('/aerial/profit-checks/preview', {})

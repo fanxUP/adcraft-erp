@@ -1,21 +1,28 @@
 """高空作业车台账模块 — Service 层"""
 
+from app.services.vehicle_people import bind, check_dispatch
+from app.models.aerial import AerialPersonnel
 from app.core.file_security import read_upload
 
+import hashlib
+import json
 import os
 import random
 import uuid
 from datetime import datetime, date
+from decimal import Decimal
 from typing import Optional
 
-from sqlalchemy import select
+from sqlalchemy import and_, or_, select
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.config import settings
-from app.models.aerial import AerialDailyLedger, AerialAttendanceRecord
+from app.models.aerial import AerialDailyLedger, AerialAttendanceRecord, AerialLedgerParticipant, AerialLedgerSettlement
+from app.models.attendance import AttendanceBusinessSource
 from app.models.notification import Notification
 from app.repositories.aerial_repo import AerialRepository
+from app.services.aerial_profit import DETAILS, VERSION, differences, money, profits, verify_detail
 
 
 class AerialService:
@@ -143,7 +150,10 @@ class AerialService:
             data["license_expire_date"] = datetime.fromisoformat(data["license_expire_date"])
         else:
             data["license_expire_date"] = None
+        linked = await bind(self.db, AerialPersonnel, data, user=self.current_user)
         obj = await self.repo.create_personnel(data)
+        if linked:
+            await self._audit_employee_link(obj)
         return self._personnel_to_dict(obj)
 
     async def delete_personnel(self, personnel_id: str) -> dict:
@@ -161,12 +171,24 @@ class AerialService:
             data["license_expire_date"] = datetime.fromisoformat(data["license_expire_date"])
         else:
             data["license_expire_date"] = None
+        linked = await bind(self.db, AerialPersonnel, data, obj, user=self.current_user)
         obj = await self.repo.update_personnel(obj, data)
+        if linked:
+            await self._audit_employee_link(obj)
         return self._personnel_to_dict(obj)
+
+    async def _audit_employee_link(self, obj):
+        from app.services.operation_log_service import log_operation
+        await log_operation(
+            self.db, self._user_id(), self.current_user.real_name if self.current_user else None,
+            "aerial_personnel", obj.id, "bind_employee", self.ip_address,
+            before_data={"employee_id": None}, after_data={"employee_id": str(obj.employee_id)},
+        )
 
     def _personnel_to_dict(self, d):
         return {
             "id": str(d.id),
+            "employee_id": str(d.employee_id) if d.employee_id else None,
             "name": d.name,
             "phone": d.phone,
             "gender": d.gender,
@@ -212,7 +234,10 @@ class AerialService:
         return self._ledger_to_dict_detail(obj)
 
     async def create_ledger(self, data: dict):
-        # 必填校验
+        from app.schemas.aerial import AerialLedgerCreate
+        participants = data.pop("participants", None)
+        allowed = set(AerialLedgerCreate.model_fields) | {"vehicle_direct_cost", "reimbursement_amount"}
+        data = {k: v for k, v in data.items() if k in allowed}
         if not data.get("work_date"):
             raise ValueError("出车日期不能为空")
         if not data.get("aerial_vehicle_id"):
@@ -225,6 +250,7 @@ class AerialService:
         # 转换类型
         data["aerial_vehicle_id"] = uuid.UUID(data["aerial_vehicle_id"])
         data["personnel_id"] = uuid.UUID(data["personnel_id"])
+        await check_dispatch(self.db, AerialPersonnel, data["personnel_id"], data.get("work_date"))
         data["work_date"] = datetime.fromisoformat(data["work_date"]) if isinstance(data["work_date"], str) else data["work_date"]
 
         for k in ["planned_start_time", "planned_end_time", "actual_start_time", "actual_end_time", "payment_time"]:
@@ -264,10 +290,15 @@ class AerialService:
                 if attempt == max_retries - 1:
                     raise ValueError("台账编号生成失败，请稍后重试")
 
+        await self._replace_participants(obj, participants)
         return self._ledger_to_dict(obj)
 
     async def update_ledger(self, ledger_id: str, data: dict):
-        obj = await self.repo.get_ledger(uuid.UUID(ledger_id))
+        from app.schemas.aerial import AerialLedgerUpdate
+        participants = data.pop("participants", None)
+        allowed = set(AerialLedgerUpdate.model_fields) | {"vehicle_direct_cost", "reimbursement_amount"}
+        data = {k: v for k, v in data.items() if k in allowed}
+        obj = await self.repo.get_ledger(uuid.UUID(ledger_id), lock=True)
         if not obj:
             raise ValueError("台账不存在")
 
@@ -281,6 +312,9 @@ class AerialService:
             elif k in data and not data.get(k):
                 data[k] = None
 
+        if data.get("personnel_id", obj.personnel_id) != obj.personnel_id or data.get("work_date", obj.work_date) != obj.work_date:
+            await check_dispatch(self.db, AerialPersonnel, data.get("personnel_id", obj.personnel_id), data.get("work_date", obj.work_date))
+
         # 如果改了车辆，更新冗余车牌号
         if "aerial_vehicle_id" in data:
             vehicle = await self.repo.get_vehicle(data["aerial_vehicle_id"])
@@ -289,22 +323,140 @@ class AerialService:
 
         before = self._ledger_to_dict(obj)
 
-        # 重新计算金额
+        for field, (relation, _, label) in DETAILS.items():
+            if data.get(field) is not None and getattr(obj, relation) and money(data[field]) != money(before[field]):
+                raise ValueError(f"已有{label}明细，请通过明细修改")
+        if (obj.vehicle_costs or obj.expenses) and data.get("aerial_vehicle_id", obj.aerial_vehicle_id) != obj.aerial_vehicle_id:
+            raise ValueError("请先解除关联车费再更换车辆")
         merged = {**before, **{k: v for k, v in data.items() if v is not None}}
+        if data.get("final_amount") is None and any(
+            data.get(k) is not None and money(data[k]) != money(before[k])
+            for k in ("receivable_amount", "discount_amount")
+        ):
+            merged.pop("final_amount", None)
         data = {**data, **self._calc_amounts(merged)}
 
+        primary_changed = data.get("personnel_id", obj.personnel_id) != obj.personnel_id
+        identity_fields = (
+            "personnel_id", "aerial_vehicle_id", "work_date", "ledger_no",
+            "actual_start_time", "actual_end_time",
+        )
+        business_identity_changed = any(
+            field in data and data[field] != getattr(obj, field)
+            for field in identity_fields
+        )
+        active_participants = [person for person in obj.participants if person.is_active]
+        if participants is None and primary_changed:
+            participants = [
+                {
+                    "personnel_id": str(person.personnel_id),
+                    "role": person.role,
+                    "work_start_time": person.work_start_time,
+                    "work_end_time": person.work_end_time,
+                    "allowance_basis": person.allowance_basis,
+                }
+                for person in active_participants
+                if person.personnel_id != obj.personnel_id
+            ]
+        if participants is not None or business_identity_changed:
+            participant_ids = [person.id for person in obj.participants]
+            decided_source = await self.db.scalar(
+                select(AttendanceBusinessSource.id)
+                .where(
+                    or_(
+                        and_(
+                            AttendanceBusinessSource.source_type == "aerial_ledger_primary",
+                            AttendanceBusinessSource.source_id == obj.id,
+                        ),
+                        and_(
+                            AttendanceBusinessSource.source_type == "aerial_participant",
+                            AttendanceBusinessSource.source_id.in_(participant_ids or [uuid.UUID(int=0)]),
+                        ),
+                    ),
+                )
+                .limit(1)
+            )
+            if decided_source:
+                raise ValueError("已有已审核的出勤依据，请先完成人工复核并保留原始依据后再修改作业信息")
         obj = await self.repo.update_ledger(obj, data)
+        if participants is not None:
+            await self._replace_participants(obj, participants)
 
         return self._ledger_to_dict(obj)
 
+    async def _replace_participants(self, ledger: AerialDailyLedger, raw_participants):
+        participants = list(raw_participants or [])
+        primary_id = ledger.personnel_id
+        primary = next(
+            (item for item in participants if uuid.UUID(str(item["personnel_id"])) == primary_id),
+            None,
+        )
+        if primary is None:
+            participants.insert(0, {"personnel_id": str(primary_id), "role": "operator"})
+        else:
+            primary["role"] = "operator"
+        if len(participants) > 20:
+            raise ValueError("单条作业最多登记20名参与人")
+
+        normalized = []
+        seen = set()
+        for item in participants:
+            personnel_id = uuid.UUID(str(item.get("personnel_id") or ""))
+            role = item.get("role") or "assistant"
+            if role not in {"operator", "driver", "assistant", "technician"}:
+                raise ValueError("参与人角色无效")
+            key = personnel_id, role
+            if key in seen:
+                raise ValueError("同一人员角色不能重复登记")
+            seen.add(key)
+            person = await self.repo.get_personnel(personnel_id)
+            if not person or person.status != "active":
+                raise ValueError("参与人档案不存在或已停用")
+            work_start = item.get("work_start_time")
+            work_end = item.get("work_end_time")
+            if isinstance(work_start, str):
+                work_start = datetime.fromisoformat(work_start)
+            if isinstance(work_end, str):
+                work_end = datetime.fromisoformat(work_end)
+            if work_start and work_end and work_end < work_start:
+                raise ValueError("参与人结束时间不能早于开始时间")
+            normalized.append({
+                "personnel": person,  # Keep the validated relationship loaded for async serialization.
+                "personnel_id": personnel_id,
+                "role": role,
+                "work_start_time": work_start,
+                "work_end_time": work_end,
+                "allowance_basis": item.get("allowance_basis"),
+            })
+
+        current = [person for person in ledger.participants if person.is_active]
+        for person in current:
+            person.is_active = False
+            person.updated_by = self._user_id()
+        await self.db.flush()
+        created = [
+            AerialLedgerParticipant(
+                ledger_id=ledger.id,
+                created_by=self._user_id(),
+                updated_by=self._user_id(),
+                **item,
+            )
+            for item in normalized
+        ]
+        self.db.add_all(created)
+        ledger.participants.extend(created)
+        await self.db.flush()
+
     async def settle_ledger(self, ledger_id: str, data: dict) -> dict:
         """登记收款：本次收款累加到实收，自动更新收款状态。"""
-        obj = await self.repo.get_ledger(uuid.UUID(ledger_id))
+        obj = await self.repo.get_ledger(uuid.UUID(ledger_id), lock=True)
         if not obj:
             raise ValueError("台账不存在")
-        amount = float(data.get("amount", 0) or 0)
+        amount = float(money(data.get("amount")))
         if amount <= 0:
             raise ValueError("本次收款金额必须大于 0")
+        if obj.settlement_type in ("free", "included_in_order") or obj.payment_status in ("free", "included_in_order"):
+            raise ValueError("免费或订单内结算作业不能单独收款")
         unpaid = float(obj.final_amount) - float(obj.received_amount)
         if amount > unpaid + 1e-6:
             raise ValueError(f"本次收款金额不能超过未收金额 {unpaid:.2f} 元")
@@ -348,14 +500,23 @@ class AerialService:
         s = await self.repo.get_settlement(uuid.UUID(settlement_id))
         if not s or s.ledger_id != uuid.UUID(ledger_id):
             raise ValueError("结算记录不存在")
-        ledger = await self.repo.get_ledger(s.ledger_id)
+        ledger = await self.repo.get_ledger(s.ledger_id, lock=True)
         if not ledger:
             raise ValueError("台账不存在")
+        s = await self.repo.get_settlement(uuid.UUID(settlement_id), lock=True)
+        if not s or uuid.UUID(str(s.ledger_id)) != uuid.UUID(str(ledger.id)):
+            raise ValueError("结算记录不存在")
+        # Preserve legacy direct receipts which predate settlement rows.
+        baseline = money(ledger.received_amount) - sum(
+            (money(row.amount) for row in ledger.settlements if not getattr(row, "is_voided", False)),
+            money(0),
+        )
+        if baseline < 0:
+            raise ValueError("实收小于结算明细，请先核对")
         await self.repo.delete_settlement(s)
-        # 实收 = 剩余结算流水之和；收款方式/时间刷新为最近一条，删空则清空
         remaining = await self.repo.sum_settlements(ledger.id)
         merged = self._ledger_to_dict(ledger)
-        merged["received_amount"] = remaining
+        merged["received_amount"] = baseline + money(remaining)
         calc = self._calc_amounts(merged)
         last = await self.repo.last_settlement(ledger.id)
         ledger.payment_method = last.payment_method if last else None
@@ -381,10 +542,45 @@ class AerialService:
             "remark": s.remark,
             "created_by": str(s.created_by) if s.created_by else None,
             "created_at": s.created_at.isoformat() if s.created_at else None,
+            "is_voided": bool(getattr(s, "is_voided", False)),
+            "reversal_reason": getattr(s, "reversal_reason", None),
+            "receipt_matches": [
+                {
+                    "id": str(match.id),
+                    "bank_entry_id": str(match.bank_entry_id),
+                    "amount": float(match.amount),
+                    "refunded_amount": float(sum(
+                        (Decimal(str(refund.amount)) for refund in (getattr(match, "refunds", None) or []) if refund.status == "active"),
+                        Decimal("0.00"),
+                    )),
+                    "net_amount": float(
+                        Decimal(str(match.amount)) - sum(
+                            (Decimal(str(refund.amount)) for refund in (getattr(match, "refunds", None) or []) if refund.status == "active"),
+                            Decimal("0.00"),
+                        )
+                    ),
+                    "mode": match.mode,
+                    "status": match.status,
+                    "reason": match.reason,
+                    "reversal_reason": match.reversal_reason,
+                    "refunds": [
+                        {
+                            "id": str(refund.id),
+                            "refund_entry_id": str(refund.refund_entry_id),
+                            "amount": float(refund.amount),
+                            "reason": refund.reason,
+                            "created_at": refund.created_at.isoformat() if refund.created_at else None,
+                        }
+                        for refund in (getattr(match, "refunds", None) or [])
+                        if refund.status == "active"
+                    ],
+                }
+                for match in (getattr(s, "receipt_matches", None) or [])
+            ],
         }
 
     async def delete_ledger(self, ledger_id: str) -> dict:
-        obj = await self.repo.get_ledger(uuid.UUID(ledger_id))
+        obj = await self.repo.get_ledger(uuid.UUID(ledger_id), lock=True)
         if not obj:
             raise ValueError("台账不存在")
 
@@ -392,27 +588,21 @@ class AerialService:
         return self._ledger_to_dict(obj)
 
     def _calc_amounts(self, data: dict) -> dict:
-        receivable = float(data.get("receivable_amount", 0) or 0)
-        discount = float(data.get("discount_amount", 0) or 0)
-        final = data.get("final_amount")
-        if final is None:
-            final = receivable - discount
-        else:
-            final = float(final)
-        received = float(data.get("received_amount", 0) or 0)
-        unpaid = final - received
-        wage = float(data.get("personnel_wage_amount", 0) or 0)
-        reimbursement = float(data.get("reimbursement_amount", 0) or 0)
-        vehicle_cost = float(data.get("vehicle_direct_cost", 0) or 0)
-
+        receivable = money(data.get("receivable_amount"))
+        discount = money(data.get("discount_amount"))
+        final = receivable - discount if data.get("final_amount") is None else money(data["final_amount"])
+        received = money(data.get("received_amount"))
+        if received > final:
+            raise ValueError("最终金额不能低于实收金额")
+        excluded = {"free", "included_in_order"}
+        standalone = data.get("settlement_type") not in excluded and data.get("payment_status") not in excluded
         result = {
-            "receivable_amount": receivable,
-            "discount_amount": discount,
-            "final_amount": final,
-            "received_amount": received,
-            "unpaid_amount": max(0, unpaid),
-            "gross_profit": received - wage - reimbursement - vehicle_cost,
-            "estimated_profit": final - wage - reimbursement - vehicle_cost,
+            "receivable_amount": float(receivable),
+            "discount_amount": float(discount),
+            "final_amount": float(final),
+            "received_amount": float(received),
+            "unpaid_amount": float(final - received) if standalone else 0,
+            **profits(dict(data, final_amount=final)),
         }
 
         # 收款状态自动判断
@@ -443,6 +633,19 @@ class AerialService:
             "personnel_id": str(l.personnel_id),
             "name": l.personnel.name if l.personnel else None,
             "assistant_names": l.assistant_names,
+            "participants": [
+                {
+                    "id": str(person.id),
+                    "personnel_id": str(person.personnel_id),
+                    "name": person.personnel.name if person.personnel else None,
+                    "employee_id": str(person.personnel.employee_id) if person.personnel and person.personnel.employee_id else None,
+                    "role": person.role,
+                    "work_start_time": person.work_start_time.isoformat() if person.work_start_time else None,
+                    "work_end_time": person.work_end_time.isoformat() if person.work_end_time else None,
+                    "allowance_basis": person.allowance_basis,
+                }
+                for person in (l.participants or []) if person.is_active
+            ],
             "customer_name": l.customer_name,
             "contact_name": l.contact_name,
             "contact_phone": l.contact_phone,
@@ -458,7 +661,8 @@ class AerialService:
             "discount_amount": float(l.discount_amount),
             "final_amount": float(l.final_amount),
             "received_amount": float(l.received_amount),
-            "unpaid_amount": float(l.unpaid_amount),
+            "unpaid_amount": 0 if (l.settlement_type in ("free", "included_in_order")
+                                   or l.payment_status in ("free", "included_in_order")) else float(l.unpaid_amount),
             "settlement_type": l.settlement_type,
             "payment_status": l.payment_status,
             "payment_method": l.payment_method,
@@ -466,8 +670,7 @@ class AerialService:
             "personnel_wage_amount": float(l.personnel_wage_amount),
             "reimbursement_amount": float(l.reimbursement_amount),
             "vehicle_direct_cost": float(l.vehicle_direct_cost),
-            "gross_profit": float(l.gross_profit),
-            "estimated_profit": float(l.estimated_profit),
+            **profits(vars(l)),
             "abnormal_flag": l.abnormal_flag,
             "abnormal_description": l.abnormal_description,
             "remark": l.remark,
@@ -477,6 +680,9 @@ class AerialService:
     def _ledger_to_dict_detail(self, l):
         d = self._ledger_to_dict(l)
         d.update({
+            "detail_differences": differences(l),
+            "stored_gross_profit": float(l.gross_profit),
+            "stored_estimated_profit": float(l.estimated_profit),
             "planned_start_time": l.planned_start_time.isoformat() if l.planned_start_time else None,
             "planned_end_time": l.planned_end_time.isoformat() if l.planned_end_time else None,
             "actual_start_time": l.actual_start_time.isoformat() if l.actual_start_time else None,
@@ -492,15 +698,44 @@ class AerialService:
 
     # ── 人员垫付 ──────────────────────────────────────────────────────────
 
+    async def _refresh_cost(self, ledger, field, amount):
+        values = {field: float(money(amount))}
+        values.update(profits({**vars(ledger), **values}))
+        await self.repo.update_ledger(ledger, values)
+
+    async def preview_profits(self):
+        digest = hashlib.sha256(VERSION.encode())
+        items, conflicts = [], []
+        estimated = gross = delta = money(0)
+        for row in await self.repo.profit_snapshot(DETAILS):
+            before = {key: float(row[key]) for key in ("gross_profit", "estimated_profit")}
+            after = profits(row)
+            issues = differences(row, snapshot=True)
+            record = dict(id=str(row["id"]), ledger_no=row["ledger_no"], before=before, after=after,
+                          detail_differences=issues)
+            digest.update(json.dumps(dict(row), default=str, sort_keys=True).encode())
+            if issues:
+                conflicts.append(record)
+            if before != after:
+                items.append(record)
+            estimated += money(after["estimated_profit"])
+            gross += money(after["gross_profit"])
+            delta += money(after["estimated_profit"]) - money(before["estimated_profit"])
+        return dict(formula_version=VERSION, snapshot_sha256=digest.hexdigest(), items=items,
+                    conflicts=conflicts, estimated_after=float(estimated), gross_after=float(gross),
+                    estimated_delta=float(delta))
+
     async def list_expenses(self, page=1, page_size=20, **filters):
         skip = (page - 1) * page_size
         items, total = await self.repo.list_expenses(skip=skip, limit=page_size, **filters)
-        return [self._expense_to_dict(e) for e in items], total
+        from app.services.vehicle_links import annotate
+        return await annotate(self.db, "advance", [self._expense_to_dict(e) for e in items]), total
 
     async def create_expense(self, data: dict):
         if not data.get("ledger_id"):
             raise ValueError("关联台账不能为空")
-        if float(data.get("amount", 0)) <= 0:
+        data["amount"] = money(data.get("amount"))
+        if data["amount"] <= 0:
             raise ValueError("金额必须大于 0")
 
         data["ledger_id"] = uuid.UUID(data["ledger_id"])
@@ -508,38 +743,73 @@ class AerialService:
         data["expense_date"] = datetime.fromisoformat(data["expense_date"]) if isinstance(data.get("expense_date"), str) else data.get("expense_date", datetime.now())
 
         # 校验台账存在
-        ledger = await self.repo.get_ledger(data["ledger_id"])
+        ledger = await self.repo.get_ledger(data["ledger_id"], lock=True)
         if not ledger:
             raise ValueError("关联台账不存在")
 
-        # 创建即登记：垫付无需审核，直接进入待报销状态
+        verify_detail(ledger, "reimbursement_amount")
+        for key in ("reviewed_at", "reviewed_by", "reimbursed_at", "reimbursed_by", "id"):
+            data.pop(key, None)
+        data["review_status"] = "pending"
         data["reimbursement_status"] = "pending_reimbursement"
 
         obj = await self.repo.create_expense(data)
 
         # 更新台账报销金额（重新汇总该台账全部垫付，避免重复累加）
         total_reimbursed = await self._sum_expenses_for_ledger(obj.ledger_id)
-        await self.repo.update_ledger(ledger, {"reimbursement_amount": total_reimbursed})
+        await self._refresh_cost(ledger, "reimbursement_amount", total_reimbursed)
         return self._expense_to_dict(obj)
+
+    async def review_detail(self, kind, key, status):
+        if status not in ("approved", "rejected"):
+            raise ValueError("审核状态无效")
+        advance = kind == "advance"
+        obj = await (self.repo.get_expense(key) if advance else self.repo.get_cost(key))
+        if not obj or obj.review_status != "pending":
+            raise ValueError("仅待审核记录可审核")
+        ledger = await self.repo.get_ledger(obj.ledger_id, lock=True) if obj.ledger_id else None
+        if ledger:
+            verify_detail(ledger, "reimbursement_amount" if advance else "vehicle_direct_cost")
+        obj.review_status = status
+        obj.reviewed_by = self._user_id()
+        obj.reviewed_at = datetime.now()
+        await self.db.flush()
+        if ledger:
+            if advance:
+                await self._refresh_cost(ledger, "reimbursement_amount", await self._sum_expenses_for_ledger(ledger.id))
+            else:
+                await self._refresh_vehicle_costs({ledger.id: ledger})
+        return {"id": str(key), "review_status": status}
 
     async def reimburse_expense(self, expense_id: str, remark: str = ""):
         obj = await self.repo.get_expense(uuid.UUID(expense_id))
         if not obj:
             raise ValueError("垫付记录不存在")
+        from app.services.vehicle_links import guard
+        await guard(self.db, "advance", obj.id)
+        if obj.review_status != "approved":
+            raise ValueError("请先审核垫付")
         if obj.reimbursement_status != "pending_reimbursement":
             raise ValueError("只能报销待报销状态的记录")
 
+        ledger = await self.repo.get_ledger(obj.ledger_id, lock=True)
+        if not ledger:
+            raise ValueError("关联台账不存在")
+        verify_detail(ledger, "reimbursement_amount")
         obj = await self.repo.update_expense(obj, {
             "reimbursement_status": "reimbursed",
             "reimbursed_at": datetime.now(),
             "reimbursed_by": self._user_id(),
         })
+        await self._refresh_cost(ledger, "reimbursement_amount", ledger.reimbursement_amount)
         return self._expense_to_dict(obj)
 
     def _expense_to_dict(self, e):
         return {
             "id": str(e.id),
             "ledger_id": str(e.ledger_id),
+            "ledger_no": e.ledger.ledger_no if e.ledger else None,
+            "plate_number": e.ledger.plate_number if e.ledger else None,
             "expense_date": e.expense_date.strftime("%Y-%m-%d") if e.expense_date else None,
             "personnel_id": str(e.personnel_id),
             "name": e.personnel.name if e.personnel else None,
@@ -556,11 +826,11 @@ class AerialService:
         }
 
     async def _sum_expenses_for_ledger(self, ledger_id) -> float:
-        """汇总台账下所有垫付的费用金额（创建即登记，全部计入）"""
+        """汇总台账下所有垫付的费用金额（仅计已审核）"""
         from sqlalchemy import select, func
         from app.models.aerial import AerialPersonnelExpense
         q = select(func.coalesce(func.sum(AerialPersonnelExpense.amount), 0)).where(
-            AerialPersonnelExpense.ledger_id == ledger_id,
+            AerialPersonnelExpense.ledger_id == ledger_id, AerialPersonnelExpense.review_status == "approved",
         )
         result = (await self.db.execute(q)).scalar()
         return float(result)
@@ -588,6 +858,8 @@ class AerialService:
         data["personnel_id"] = uuid.UUID(data["personnel_id"])
         if data.get("ledger_id"):
             data["ledger_id"] = uuid.UUID(data["ledger_id"])
+        else:
+            data["ledger_id"] = None
 
         # 计算最终工资
         final = float(data.get("final_wage_amount", 0) or 0)
@@ -601,14 +873,14 @@ class AerialService:
             final = base + trip + hourly + commission + allowance - deduction
             data["final_wage_amount"] = max(0, final)
 
+        if data.get("ledger_id"):
+            ledger = await self.repo.get_ledger(data["ledger_id"], lock=True)
+            if not ledger:
+                raise ValueError("关联台账不存在")
+            verify_detail(ledger, "personnel_wage_amount")
         obj = await self.repo.create_wage(data)
-
-        # 更新台账工资金额（重新汇总所有工资，避免重复累加）
-        if obj.ledger_id:
-            ledger = await self.repo.get_ledger(obj.ledger_id)
-            if ledger:
-                total_wages = await self._sum_wages_for_ledger(obj.ledger_id)
-                await self.repo.update_ledger(ledger, {"personnel_wage_amount": total_wages})
+        if data.get("ledger_id"):
+            await self._refresh_cost(ledger, "personnel_wage_amount", await self._sum_wages_for_ledger(obj.ledger_id))
 
         return self._wage_to_dict(obj)
 
@@ -616,6 +888,8 @@ class AerialService:
         obj = await self.repo.get_wage(uuid.UUID(wage_id))
         if not obj:
             raise ValueError("工资记录不存在")
+        if obj.personnel and obj.personnel.employee_id:
+            raise ValueError("该人员已纳入人事工资，请在人事工资模块核对并发放，避免重复支付")
         obj = await self.repo.update_wage(obj, {
             "payment_status": "paid",
             "paid_at": datetime.now(),
@@ -630,6 +904,8 @@ class AerialService:
             "wage_month": w.wage_month,
             "personnel_id": str(w.personnel_id),
             "name": w.personnel.name if w.personnel else None,
+            "employee_id": str(w.personnel.employee_id) if w.personnel and w.personnel.employee_id else None,
+            "is_internal_personnel": bool(w.personnel and w.personnel.employee_id),
             "wage_type": w.wage_type,
             "base_wage": float(w.base_wage),
             "trip_wage": float(w.trip_wage),
@@ -649,76 +925,81 @@ class AerialService:
     async def list_costs(self, page=1, page_size=20, **filters):
         skip = (page - 1) * page_size
         items, total = await self.repo.list_costs(skip=skip, limit=page_size, **filters)
-        return [self._cost_to_dict(c) for c in items], total
+        from app.services.vehicle_links import annotate
+        return await annotate(self.db, "aerial", [self._cost_to_dict(c) for c in items]), total
+
+    async def _cost_ledgers(self, old, new, vehicle):
+        if old != new and not settings.AERIAL_COST_LINK_ENABLED:
+            raise ValueError("作业关联暂未开启")
+        ledgers = {}
+        # Lock both parents in a deterministic order before moving the expense.
+        for key in sorted({old, new} - {None}):
+            ledger = await self.repo.get_ledger(key, lock=True)
+            if not ledger:
+                raise ValueError("关联台账不存在")
+            if key == new and ledger.aerial_vehicle_id != vehicle:
+                raise ValueError("费用和作业必须属于同一车辆")
+            verify_detail(ledger, "vehicle_direct_cost")
+            ledgers[key] = ledger
+        return ledgers
+
+    async def _refresh_vehicle_costs(self, ledgers):
+        from sqlalchemy import func
+        from app.models.aerial import AerialVehicleCost
+        for key, ledger in ledgers.items():
+            total = await self.db.scalar(select(func.sum(AerialVehicleCost.amount)).where(
+                AerialVehicleCost.ledger_id == key, AerialVehicleCost.review_status == "approved"
+            ))
+            await self._refresh_cost(ledger, "vehicle_direct_cost", total or 0)
+
+    def _cost_data(self, data):
+        from app.schemas.aerial import AerialVehicleCostCreate
+        data = {k: v for k, v in data.items() if k in AerialVehicleCostCreate.model_fields}
+        if "amount" in data:
+            data["amount"] = money(data["amount"])
+            if data["amount"] <= 0:
+                raise ValueError("金额必须大于 0")
+        for key in ("ledger_id", "handler_id", "payer_id", "aerial_vehicle_id"):
+            if key in data:
+                data[key] = uuid.UUID(str(data[key])) if data[key] else None
+        if isinstance(data.get("cost_date"), str):
+            data["cost_date"] = datetime.fromisoformat(data["cost_date"])
+        return data
 
     async def create_cost(self, data: dict):
-        if float(data.get("amount", 0)) <= 0:
-            raise ValueError("金额必须大于 0")
-        data["aerial_vehicle_id"] = uuid.UUID(data["aerial_vehicle_id"])
-        if data.get("ledger_id"):
-            data["ledger_id"] = uuid.UUID(data["ledger_id"])
-        data["cost_date"] = datetime.fromisoformat(data["cost_date"]) if isinstance(data.get("cost_date"), str) else data.get("cost_date", datetime.now())
-        for k in ["handler_id", "payer_id"]:
-            if data.get(k):
-                data[k] = uuid.UUID(data[k])
-
+        data = self._cost_data(data)
+        if not all(data.get(k) for k in ("aerial_vehicle_id", "cost_date", "cost_type", "amount")):
+            raise ValueError("请填写车辆、日期、费用类型和金额")
+        ledgers = await self._cost_ledgers(None, data.get("ledger_id"), data["aerial_vehicle_id"])
         obj = await self.repo.create_cost(data)
-
-        # 如果关联台账，更新台账车辆费用
-        if obj.ledger_id:
-            ledger = await self.repo.get_ledger(obj.ledger_id)
-            if ledger:
-                new_cost = float(ledger.vehicle_direct_cost) + float(obj.amount)
-                await self.repo.update_ledger(ledger, {"vehicle_direct_cost": new_cost})
-
+        await self._refresh_vehicle_costs(ledgers)
         return self._cost_to_dict(obj)
 
     async def update_cost(self, cost_id: str, data: dict) -> dict:
         obj = await self.repo.get_cost(uuid.UUID(cost_id))
         if not obj:
             raise ValueError("费用记录不存在")
-        # 空 ledger_id 直接忽略，避免空串写入 UUID 列
-        if "ledger_id" in data and not data.get("ledger_id"):
-            data.pop("ledger_id")
-        if "amount" in data and data["amount"] is not None and float(data["amount"]) <= 0:
-            raise ValueError("金额必须大于 0")
-        if data.get("aerial_vehicle_id"):
-            data["aerial_vehicle_id"] = uuid.UUID(data["aerial_vehicle_id"])
-        if data.get("cost_date"):
-            data["cost_date"] = datetime.fromisoformat(data["cost_date"]) if isinstance(data["cost_date"], str) else data["cost_date"]
-        for k in ["handler_id", "payer_id"]:
-            if k in data:
-                val = data.get(k)
-                if val:
-                    data[k] = uuid.UUID(val)
-                else:
-                    # 显式清空（repo.update_cost 跳过 None，需直接置空）
-                    setattr(obj, k, None)
-                    await self.db.flush()
-                    data.pop(k, None)
-        old_amount = float(obj.amount)
-        new_amount = float(data["amount"]) if "amount" in data and data["amount"] is not None else old_amount
+        from app.services.vehicle_links import guard
+        await guard(self.db, "aerial", obj.id)
+        data = self._cost_data(data)
+        ledgers = await self._cost_ledgers(obj.ledger_id, data.get("ledger_id", obj.ledger_id),
+                                           data.get("aerial_vehicle_id", obj.aerial_vehicle_id))
+        data.update(review_status="pending", reviewed_at=None, reviewed_by=None)
         obj = await self.repo.update_cost(obj, data)
-        # 若改金额且关联台账，按差值同步台账车辆费用（镜像 create/delete_cost）
-        if obj.ledger_id and abs(new_amount - old_amount) > 1e-9:
-            ledger = await self.repo.get_ledger(obj.ledger_id)
-            if ledger:
-                new_cost = float(ledger.vehicle_direct_cost) + (new_amount - old_amount)
-                await self.repo.update_ledger(ledger, {"vehicle_direct_cost": max(new_cost, 0)})
+        await self._refresh_vehicle_costs(ledgers)
         return self._cost_to_dict(obj)
 
     async def delete_cost(self, cost_id: str) -> dict:
         obj = await self.repo.get_cost(uuid.UUID(cost_id))
         if not obj:
             raise ValueError("费用记录不存在")
-        # 若关联台账，反向扣减台账车辆费用（镜像 create_cost）
-        if obj.ledger_id:
-            ledger = await self.repo.get_ledger(obj.ledger_id)
-            if ledger:
-                new_cost = float(ledger.vehicle_direct_cost) - float(obj.amount)
-                await self.repo.update_ledger(ledger, {"vehicle_direct_cost": max(new_cost, 0)})
+        from app.services.vehicle_links import guard
+        await guard(self.db, "aerial", obj.id)
+        ledgers = await self._cost_ledgers(obj.ledger_id, None, None)
+        result = self._cost_to_dict(obj)
         await self.repo.delete_cost(obj)
-        return self._cost_to_dict(obj)
+        await self._refresh_vehicle_costs(ledgers)
+        return result
 
     def _cost_to_dict(self, c):
         return {
@@ -726,6 +1007,7 @@ class AerialService:
             "aerial_vehicle_id": str(c.aerial_vehicle_id),
             "plate_number": c.aerial_vehicle.plate_number if c.aerial_vehicle else None,
             "ledger_id": str(c.ledger_id) if c.ledger_id else None,
+            "ledger_no": c.ledger.ledger_no if c.ledger else None,
             "cost_date": c.cost_date.strftime("%Y-%m-%d") if c.cost_date else None,
             "cost_type": c.cost_type,
             "amount": float(c.amount),
@@ -851,7 +1133,7 @@ class AerialService:
 
     async def get_today_ledgers(self):
         today_str = date.today().strftime("%Y-%m-%d")
-        items, _ = await self.repo.list_ledgers(date_from=today_str, date_to=today_str, limit=100)
+        items, _ = await self.repo.list_ledgers(date_from=today_str, date_to=today_str, limit=None)
         return [self._ledger_to_dict(l) for l in items]
 
     async def get_reminders(self):
@@ -877,7 +1159,7 @@ class AerialService:
 
     async def get_report_daily(self, date_str: str):
         summary = await self.repo.get_daily_summary(date_str)
-        items, _ = await self.repo.list_ledgers(date_from=date_str, date_to=date_str, limit=100)
+        items, _ = await self.repo.list_ledgers(date_from=date_str, date_to=date_str, limit=None)
         summary["ledgers"] = [self._ledger_to_dict(l) for l in items]
         return summary
 
@@ -891,10 +1173,9 @@ class AerialService:
         summary["avg_trip_profit"] = round(avg_trip_profit, 2)
         return summary
 
-    async def get_report_receivables(self, page=1, page_size=20):
-        items, total = await self.repo.get_unpaid_ledgers((page - 1) * page_size, page_size)
+    async def get_report_receivables(self, page=1, page_size=20, **filters):
+        items, total, total_unpaid = await self.repo.get_unpaid_ledgers((page - 1) * page_size, page_size, **filters)
         ledgers = [self._ledger_to_dict(l) for l in items]
-        total_unpaid = sum(l["unpaid_amount"] for l in ledgers)
         return {"items": ledgers, "total": total, "total_unpaid": total_unpaid}
 
     async def get_report_reimbursements(self, page=1, page_size=20):

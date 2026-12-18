@@ -170,7 +170,7 @@ class SalaryRecordService:
 
     @staticmethod
     def _assert_editable(record):
-        if record and (record.payment_status == "paid" or isinstance(getattr(record, "paid_at", None), datetime) or isinstance(getattr(record, "expense_id", None), UUID)):
+        if record and (record.payment_status in {"partial", "paid"} or isinstance(getattr(record, "paid_at", None), datetime) or isinstance(getattr(record, "expense_id", None), UUID)):
             raise ValueError("工资已发放或已登记支出，不能覆盖金额、重新计算或撤回状态；请通过补发支出记录更正")
 
     async def _month_items(self, month):
@@ -939,12 +939,13 @@ class SalaryRecordService:
                 vals.update(snap["values"])
             status, paid, remaining, paid_at = await self._payment_summary(rec)
             rows.append(dict(employee_id=eid,
+                salary_id=str(rec.id) if rec else None,
                 employee_no=identity.get("employee_no", e.employee_no if e else ""),
                 employee_name=identity.get("employee_name", e.name if e else "历史员工"),
                 department=identity.get("department", e.department if e else None), values=vals,
                 payment_status=status, paid_amount=paid, remaining_amount=remaining, paid_at=paid_at,
-                locked=bool(rec and (rec.payment_status == "paid" or rec.paid_at or rec.expense_id)),
-                lock_reason=("已登记支出，金额已锁定" if rec.expense_id else "含历史发放信息，金额已锁定") if rec and (rec.payment_status == "paid" or rec.paid_at or rec.expense_id) else None,
+                locked=bool(rec and (paid > 0 or rec.paid_at or rec.expense_id)),
+                lock_reason=("已登记支出，金额已锁定" if rec.expense_id else "已有付款或历史认领，金额已锁定") if rec and (paid > 0 or rec.paid_at or rec.expense_id) else None,
                 expense_id=str(rec.expense_id) if rec and rec.expense_id else None,
                 has_snapshot=bool(snap), remark=rec.remark if rec else None))
         return {"month": month, "items": items, "rows": rows}
@@ -952,16 +953,22 @@ class SalaryRecordService:
     async def _payment_summary(self, rec):
         if not rec:
             return None, 0, 0, None
-        if rec.expense_id:
-            from app.services.payable_service import PayableService
-            data = await PayableService(self.db).get_payable("expense", rec.expense_id)
-            if data is None:
-                raise ValueError("工资关联支出不存在，请核查，不能重新登记发放")
-            paid = float(data["paid_amount"])
-            remaining = float(data["remaining_amount"])
-            return "paid" if remaining == 0 else "partial" if paid else "calculated", paid, remaining, max((v["paid_at"] for v in data["payments"] if not v["is_voided"] and v["paid_at"]), default=None)
-        paid = float(rec.net_salary or 0) if rec.payment_status == "paid" else 0
-        return rec.payment_status, paid, float(rec.net_salary or 0) - paid, rec.paid_at.isoformat() if rec.paid_at else None
+        if not rec.expense_id and not self._snapshot(rec).get("payment_claims_managed"):
+            paid = float(rec.net_salary or 0) if rec.payment_status == "paid" else 0
+            return (
+                rec.payment_status,
+                paid,
+                float(rec.net_salary or 0) - paid,
+                rec.paid_at.isoformat() if rec.paid_at else None,
+            )
+        from app.services.salary_accounting import SalaryAccountingService
+        summary = await SalaryAccountingService(self.db).payment_summary(rec)
+        return (
+            summary["status"],
+            float(summary["paid_amount"]),
+            float(summary["remaining_amount"]),
+            summary["paid_at"],
+        )
 
     async def save_cells(self, month, cells=None, payments=None, remarks=None):
         """保存网格手工修改的单元格、支付状态与备注。
@@ -1055,20 +1062,26 @@ class SalaryRecordService:
             return await PayableService(self.db).get_payable("expense", record.expense_id)
         if not record or record.payment_status == "pending":
             raise ValueError("请先核算并确认工资")
-        if (record.payment_status == "paid" or record.paid_at) and not record.expense_id:
+        if (
+            (record.payment_status == "paid" or record.paid_at)
+            and not record.expense_id
+            and not self._snapshot(record).get("payment_claims_managed")
+        ):
             raise ValueError("历史已发工资不重复生成支出，请到支出中核对原付款")
         if not data.get("paid_at"):
             raise ValueError("请选择实际付款日期")
         amount = Decimal(str(data["amount"]))
         if not amount.is_finite() or amount <= 0 or amount != amount.quantize(Decimal("0.01")):
             raise ValueError("付款金额必须大于0，最多两位小数")
-        if amount > Decimal(str(record.net_salary)):
-            raise ValueError("付款金额不能超过实发工资")
+        from app.services.salary_accounting import SalaryAccountingService
+        summary_before = await SalaryAccountingService(self.db).payment_summary(record)
+        if amount > summary_before["remaining_amount"]:
+            raise ValueError("付款金额不能超过扣除历史认领后的工资剩余可付金额")
         await CompanyAccountService(self.db).resolve(data.get("payment_account_id"))
         if not record.expense_id:
             emp = await self._load_employee(employee_id)
             expense = await ExpenseService(self.db).create_expense(dict(paid_amount=0,
-                payable_amount=record.net_salary, category="工资", payee_name=emp.name,
+                payable_amount=summary_before["remaining_amount"], category="工资", payee_name=emp.name,
                 description=f"{month} 工资 · {emp.employee_no} {emp.name}",
                 expense_date=data["paid_at"]), operated_by)
             record.expense_id = UUID(expense["id"])

@@ -1,5 +1,6 @@
 <template>
   <div class="vehicle-dashboard">
+      <VehicleMatches />
     <!-- 14 项核心指标 -->
     <el-row :gutter="16" class="stat-row">
       <el-col :xs="12" :sm="8" :md="6" v-for="card in overviewCards" :key="card.key">
@@ -133,9 +134,13 @@
         </el-card>
       </el-col>
     </el-row>
+    <FinancePerformancePanel v-if="auth.can('finance:view_cost')" object-type="vehicle" compact />
   </div>
 </template>
 <script setup lang="ts">
+import VehicleMatches from '@/components/payments/VehicleMatches.vue'
+import FinancePerformancePanel from '@/components/finance/FinancePerformancePanel.vue'
+import { useAuthStore } from '@/stores/auth'
 import { formatDate } from '@/utils/datetime'
 import { ref, onMounted, computed } from 'vue'
 import {
@@ -149,6 +154,8 @@ import {
   type RemindersData, type DailyReportData, type ExpenseRankingItem,
   type DriverRankingItem,
 } from '@/api/vehicles'
+
+const auth = useAuthStore()
 
 const overviewData = ref<VehicleOverviewData>({
   total_vehicles: 0, available_vehicles: 0, in_use_vehicles: 0,

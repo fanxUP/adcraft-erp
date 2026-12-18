@@ -2,6 +2,7 @@
   <div class="page">
     <!-- Order info header -->
     <div class="order-header">
+      <VehicleMatches />
       <el-button text @click="goBack">
         <el-icon><ArrowLeft /></el-icon> 返回列表
       </el-button>
@@ -462,6 +463,7 @@
 </template>
 
 <script setup lang="ts">
+import VehicleMatches from '@/components/payments/VehicleMatches.vue'
 import { getErrorMessage } from '@/utils/error'
 import PaymentAccountSelect from '@/components/payments/PaymentAccountSelect.vue'
 import { formatDate } from '@/utils/datetime'

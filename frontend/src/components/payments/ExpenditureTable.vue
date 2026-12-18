@@ -1,6 +1,7 @@
 <template>
   <section class="expenditure-view" :aria-label="view === 'ledger' ? '支出台账' : paymentQueue === 'unassigned' ? '待归户付款' : paymentQueue === 'undated' ? '日期待核实付款' : '付款记录'">
     <PageToolbar aria-label="支出筛选">
+      <OwnershipFilters v-model="ownershipFilters" />
       <el-form inline class="expenditure-filters" @submit.prevent="search">
         <el-form-item label="搜索">
           <el-input v-model="keyword" clearable maxlength="128" placeholder="单号、项目或供应商" aria-label="支出搜索" @keyup.enter="search" />
@@ -86,7 +87,8 @@
         <el-table-column prop="supplier_name" label="供应商 / 收款方" min-width="160" show-overflow-tooltip>
           <template #default="{ row }">{{ row.supplier_name || '—' }}</template>
         </el-table-column>
-        <el-table-column label="分类" min-width="100">
+        <el-table-column label="车辆及人员归属" min-width="205" show-overflow-tooltip><template #default="{row}">{{row.link_state ? description(row) : ''}}</template></el-table-column>
+              <el-table-column label="分类" min-width="100">
           <template #default="{ row }">{{ expenditureCategoryLabel(row.source_type, row.category) }}</template>
         </el-table-column>
         <el-table-column v-if="view === 'ledger'" label="业务总额" min-width="140" align="right">
@@ -225,6 +227,9 @@
 </template>
 
 <script setup lang="ts">
+import OwnershipFilters from '@/components/payments/OwnershipFilters.vue'
+import {description,type Filters} from '@/api/vehicleFinance'
+const ownershipFilters=ref<Filters>({})
 import { computed, onMounted, onUnmounted, reactive, ref, watch } from 'vue'
 import { ElMessage, ElMessageBox } from 'element-plus'
 import { useRouter } from 'vue-router'
@@ -405,6 +410,7 @@ async function fetchData() {
   selected.value = null
   try {
     const data = await getExpenditure(props.view, {
+      ...ownershipFilters.value,
       page: page.value, page_size: pageSize.value,
       ...(sourceType.value ? { source_type: sourceType.value } : {}),
       ...(keyword.value.trim() ? { keyword: keyword.value.trim() } : {}),
@@ -423,6 +429,7 @@ async function fetchData() {
 }
 function search() { page.value = 1; void fetchData() }
 function reset() {
+  ownershipFilters.value={}
   sourceType.value = ''
   accountFilter.value = ''
   keyword.value = ''

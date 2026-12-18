@@ -265,10 +265,11 @@
                 <el-tag v-else size="small" type="info">待关联</el-tag>
               </template>
             </el-table-column>
-            <el-table-column label="操作" width="120" fixed="right">
+            <el-table-column label="操作" width="190" fixed="right">
               <template #default="{ row }">
                 <el-button v-if="row.status === 'unlinked' && canAssociate" text type="primary" size="small" @click="openAssociation(row)">关联</el-button>
                 <el-button v-if="row.status === 'linked' && canUnlink" text type="danger" size="small" :disabled="saving" @click="handleUnlink(row)">取消关联</el-button>
+                <el-button v-if="canMatchAerialReceipt" text type="warning" size="small" @click="openAerialReceiptMatch(row.id)">匹配高空作业</el-button>
               </template>
             </el-table-column>
           </el-table>
@@ -520,6 +521,11 @@
         <el-button type="primary" :loading="allocationSaving" :disabled="!canSaveAllocation" @click="saveAllocationAdjustment">确认调整</el-button>
       </template>
     </el-dialog>
+    <AerialReceiptMatchDialog
+      v-model="aerialReceiptMatchVisible"
+      :bank-entry-id="aerialReceiptBankEntryId"
+      @completed="fetchPayments"
+    />
   </AppPage>
 </template>
 
@@ -548,6 +554,7 @@ import { getErrorMessage } from '@/utils/error'
 import { formatDate } from '@/utils/datetime'
 import { formatMoney } from '@/utils/format'
 import { confirmBankReceiptUnlink } from '@/utils/bankReceiptUnlink'
+import AerialReceiptMatchDialog from '@/components/aerial/AerialReceiptMatchDialog.vue'
 import { AppPage, DataTableShell, PageHeader, PageToolbar, StatePanel, StatusTag } from '@/components/ui'
 
 type ContractOption = CustomerDebtContract & { customer_name: string }
@@ -560,8 +567,15 @@ const auth = useAuthStore()
 const canReadBank = computed(() => auth.can('company_account:ledger_read'))
 const canRegisterInLedger = computed(() => auth.canAll(['company_account:ledger_read', 'company_account:ledger_create']))
 const canAssociate = computed(() => canReadBank.value && auth.canAll(['payment:create', 'report:view_financial']))
+const canMatchAerialReceipt = computed(() => auth.canAll(['aerial:finance', 'company_account:ledger_read']))
 const canUnlink = computed(() => auth.can('payment:void'))
 const canAdjustAllocation = computed(() => auth.canAll(['payment:read', 'payment:allocate', 'report:view_financial']))
+const aerialReceiptMatchVisible = ref(false)
+const aerialReceiptBankEntryId = ref<string | null>(null)
+function openAerialReceiptMatch(entryId: string) {
+  aerialReceiptBankEntryId.value = entryId
+  aerialReceiptMatchVisible.value = true
+}
 
 const activeTab = ref('debt')
 const debtLoading = ref(false)

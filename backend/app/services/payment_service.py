@@ -7,6 +7,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.models.business_document import BusinessDocument
 from app.models.contract import Contract
+from app.services import vehicle_finance as vf
 from app.models.payment import CustomerStatement, Expense, Payment, PaymentAllocation
 from app.domain.payment_dates import require_payment_date
 from app.repositories.payment_repo import (
@@ -685,11 +686,15 @@ class ExpenseService:
         payable_paid_amount, payment_count = payment_summaries.get(
             ("expense", e.id), (Decimal("0"), 0)
         )
-        return self._to_dict(
-            e,
-            payable_paid_amount=payable_paid_amount,
-            payment_count=payment_count,
+        result = self._to_dict(
+            e, payable_paid_amount=payable_paid_amount, payment_count=payment_count
         )
+        metadata = {"source_kind": "expense", "source_id": str(e.id)}
+        await vf.decorate(self.db, [metadata])
+        result.update(
+            {k: v for k, v in metadata.items() if not k.startswith("source_")}
+        )
+        return result
 
     async def _get_payable_payment_summaries(
         self,
@@ -749,6 +754,7 @@ class ExpenseService:
             created_by=created_by,
         )
         await self.repo.create(expense)
+        await vf.save_links(self.db, expense, data, new=True)
         return self._to_dict(expense)
 
     async def _assert_not_salary(self, expense_id):
@@ -761,6 +767,8 @@ class ExpenseService:
         e = await self.repo.get_by_id(expense_id, for_update=True)
         if not e:
             raise ValueError("支出记录不存在")
+        from app.services.vehicle_links import guard
+        await guard(self.db, "expense", expense_id)
         await self._assert_not_salary(expense_id)
         current_payable_amount = _money_or_zero(getattr(e, "payable_amount", 0))
         requested_payable_amount = _money_or_zero(
@@ -783,7 +791,13 @@ class ExpenseService:
             amount,
             requested_payable_amount,
         )
-        normalized = dict(data)
+        normalized = {
+            k: v
+            for k, v in data.items()
+            if k not in ("vehicle_allocations", "personnel_links", "pending_reason")
+        }
+        if "category" in normalized:
+            normalized["category"] = (normalized["category"] or "").strip() or None
         normalized["amount"] = amount
         normalized["payable_amount"] = payable_amount
         if "expense_date" in normalized:
@@ -792,6 +806,8 @@ class ExpenseService:
         # database column.  Persist total amount and payable total only.
         normalized.pop("paid_amount", None)
         allow_null_fields: set[str] = {"payment_account_id"}
+        if "category" in normalized:
+            allow_null_fields.add("category")
         if "expense_date" in normalized:
             allow_null_fields.add("expense_date")
         if "supplier_id" in normalized:
@@ -825,6 +841,7 @@ class ExpenseService:
             data, amount - payable_amount, current=e, payment_changed=payment_changed,
         )
         await self.repo.update(e, normalized, allow_null_fields=allow_null_fields)
+        await vf.save_links(self.db, e, data, new=False)
         return self._to_dict(e)
 
     async def delete_expense(self, expense_id: UUID) -> None:
@@ -832,6 +849,8 @@ class ExpenseService:
         if not e:
             raise ValueError("支出记录不存在")
 
+        from app.services.vehicle_links import guard
+        await guard(self.db, "expense", expense_id)
         await self._assert_not_salary(expense_id)
         await FinanceReconciliationService(self.db).assert_source_has_no_active_reconciliations(
             source_type="expense", source_id=e.id,
@@ -857,6 +876,8 @@ class ExpenseService:
         if not e:
             raise ValueError("支出记录不存在")
 
+        from app.services.vehicle_links import guard
+        await guard(self.db, "expense", expense_id)
         await self._assert_not_salary(expense_id)
         await FinanceReconciliationService(self.db).assert_source_has_no_active_reconciliations(
             source_type="expense", source_id=e.id,

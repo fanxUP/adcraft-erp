@@ -1,5 +1,6 @@
 <template>
   <AppPage>
+      <VehicleMatches />
     <template #header>
       <PageHeader
         title="应付账款"
@@ -220,6 +221,7 @@
 </template>
 
 <script setup lang="ts">
+import VehicleMatches from '@/components/payments/VehicleMatches.vue'
 import { getErrorMessage } from '@/utils/error'
 import PaymentAccountSelect from '@/components/payments/PaymentAccountSelect.vue'
 import { computed, onMounted, reactive, ref, watch } from 'vue'

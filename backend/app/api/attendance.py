@@ -7,10 +7,11 @@ from app.core.database import get_db
 from app.core.deps import get_current_user
 from app.core.permissions import PERM_SYSTEM_SUPER_ADMIN, require_permission, require_any_permission, user_has_permission
 from app.models.user import User
-from app.schemas.attendance import AttendanceRuleCreate, AttendanceRuleUpdate, AttendanceRecordCreate, AttendanceRecordUpdate
+from app.schemas.attendance import AttendanceRuleCreate, AttendanceRuleUpdate, AttendanceRecordCreate, AttendanceRecordUpdate, AttendanceBusinessDecision
 from app.schemas.common import success, success_paginated
 from app.services.attendance_service import AttendanceRuleService, AttendanceRecordService
 from app.services.employee_service import EmployeeService
+from app.services.attendance_business_sources import AttendanceBusinessSourceService
 
 logger = logging.getLogger(__name__)
 router = APIRouter(
@@ -91,4 +92,54 @@ async def attendance_monthly(month: str, db=Depends(get_db), current_user=Depend
     try:
         return success(await AttendanceSummaryService(db).monthly(month))
     except ValueError as e:
+        return {"code": 40001, "message": str(e), "data": None}
+
+
+@router.get("/business-sources")
+async def list_business_sources(
+    date_from: date | None = Query(None),
+    date_to: date | None = Query(None),
+    status: str | None = Query(None, pattern="^(pending|confirmed|rejected)$"),
+    db=Depends(get_db),
+    current_user=Depends(require_permission("attendance:read")),
+):
+    try:
+        return success(await AttendanceBusinessSourceService(db).list_sources(date_from, date_to, status))
+    except ValueError as e:
+        return {"code": 40001, "message": str(e), "data": None}
+
+
+@router.post("/business-sources/{source_type}/{source_id}/confirm")
+async def confirm_business_source(
+    source_type: str,
+    source_id: UUID,
+    data: AttendanceBusinessDecision,
+    db=Depends(get_db),
+    current_user=Depends(require_permission("attendance:manage")),
+):
+    try:
+        result = await AttendanceBusinessSourceService(db).confirm(
+            source_type, source_id, current_user.id, data.reason
+        )
+        return success(result)
+    except ValueError as e:
+        await db.rollback()
+        return {"code": 40001, "message": str(e), "data": None}
+
+
+@router.post("/business-sources/{source_type}/{source_id}/reject")
+async def reject_business_source(
+    source_type: str,
+    source_id: UUID,
+    data: AttendanceBusinessDecision,
+    db=Depends(get_db),
+    current_user=Depends(require_permission("attendance:manage")),
+):
+    try:
+        result = await AttendanceBusinessSourceService(db).reject(
+            source_type, source_id, current_user.id, data.reason or ""
+        )
+        return success(result)
+    except ValueError as e:
+        await db.rollback()
         return {"code": 40001, "message": str(e), "data": None}

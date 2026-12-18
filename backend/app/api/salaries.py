@@ -5,18 +5,21 @@ from pydantic import BaseModel, Field
 from datetime import date
 from decimal import Decimal
 from sqlalchemy.ext.asyncio import AsyncSession
+from typing import Literal
 from app.core.database import get_db
 from app.core.deps import get_current_user
 from app.core.permissions import PERM_SYSTEM_SUPER_ADMIN, require_permission, require_any_permission, user_has_permission
 from app.schemas.salary import SalaryRecordCreate, SalaryRecordUpdate, SalaryGenerateRequest
 from app.schemas.common import success, success_paginated
 from app.services.salary_service import SalaryRecordService
+from app.services.salary_accounting import SalaryAccountingService
 
 logger = logging.getLogger(__name__)
 router = APIRouter(
     prefix="/salaries",
     tags=["Salaries"],
 )
+claims_router = APIRouter(prefix="/salary-payment-claims", tags=["Salaries"])
 
 
 # ── 工资网格（考勤式）：指标列 + 公式 + 单元格 ─────────────────────────────
@@ -84,6 +87,37 @@ class SalaryPaymentRequest(BaseModel):
     remark: str | None = None
 
 
+class SalaryClaimPreviewRequest(BaseModel):
+    bank_ledger_entry_id: UUID
+    amount: Decimal = Field(gt=0, max_digits=14, decimal_places=2)
+
+
+class SalaryClaimCreateRequest(SalaryClaimPreviewRequest):
+    request_id: UUID
+
+
+class SalaryClaimVoidRequest(BaseModel):
+    request_id: UUID
+    reason: str = Field(min_length=1, max_length=500)
+
+
+class SalaryCostAllocationInput(BaseModel):
+    component_key: str = Field(min_length=1, max_length=32)
+    cost_month: str | None = Field(default=None, pattern=r"^\d{4}-(0[1-9]|1[0-2])$")
+    target_type: Literal["vehicle", "aerial", "department"]
+    vehicle_id: UUID | None = None
+    aerial_vehicle_id: UUID | None = None
+    department: str | None = Field(default=None, max_length=128)
+    allocation_method: Literal["percentage", "hours", "fixed", "manual"]
+    weight: Decimal | None = Field(default=None, gt=0, max_digits=14, decimal_places=4)
+    amount: Decimal | None = Field(default=None, gt=0, max_digits=14, decimal_places=2)
+
+
+class SalaryCostAllocationSaveRequest(BaseModel):
+    reason: str = Field(min_length=1, max_length=500)
+    allocations: list[SalaryCostAllocationInput] = Field(default_factory=list, max_length=100)
+
+
 @router.post("/payments")
 async def register_salary_payment(data: SalaryPaymentRequest, db=Depends(get_db), current_user=Depends(require_permission('salary:pay'))):
     try:
@@ -92,6 +126,29 @@ async def register_salary_payment(data: SalaryPaymentRequest, db=Depends(get_db)
     except ValueError as e:
         await db.rollback()
         return {"code": 40001, "message": str(e), "data": None}
+
+
+@router.get("/payment-claims/candidates")
+async def salary_claim_candidates_for_bank_entry(
+    bank_ledger_entry_id: UUID,
+    db=Depends(get_db),
+    current_user=Depends(require_permission('salary:pay')),
+):
+    try:
+        items = await SalaryAccountingService(db).claim_candidates_for_entry(bank_ledger_entry_id)
+        return success(items)
+    except ValueError as e:
+        return {"code": 40001, "message": str(e), "data": None}
+
+
+@router.get("/allocation-options/vehicles")
+async def salary_allocation_vehicle_options(
+    keyword: str = Query(default="", max_length=100),
+    page: int = Query(default=1, ge=1),
+    db=Depends(get_db),
+    current_user=Depends(require_permission('salary:read')),
+):
+    return success(await SalaryAccountingService(db).allocation_vehicle_options(keyword, page))
 
 
 class SalaryGridRemark(BaseModel):
@@ -138,6 +195,19 @@ async def salary_report(month: str, db=Depends(get_db), current_user=Depends(req
     """仿 Excel「工资计算明细表」的月度工资报表。"""
     try:
         return success(await SalaryRecordService(db).report_month(month))
+    except ValueError as e:
+        await db.rollback()
+        return {"code": 40001, "message": str(e), "data": None}
+
+
+@router.get("/payment-month-report")
+async def salary_payment_month_report(
+    month: str = Query(..., pattern=r"^\d{4}-(0[1-9]|1[0-2])$"),
+    db=Depends(get_db),
+    current_user=Depends(require_permission('salary:read')),
+):
+    try:
+        return success(await SalaryAccountingService(db).payment_month_report(month))
     except ValueError as e:
         await db.rollback()
         return {"code": 40001, "message": str(e), "data": None}
@@ -351,6 +421,113 @@ async def get_salary(salary_id: str, db=Depends(get_db), current_user=Depends(re
     if not s:
         return {"code": 40401, "message": "工资记录不存在", "data": None}
     return success(s)
+
+
+@router.get("/{salary_id}/allocation-preview")
+async def salary_allocation_preview(
+    salary_id: str,
+    db=Depends(get_db),
+    current_user=Depends(require_permission('salary:read')),
+):
+    try:
+        return success(await SalaryAccountingService(db).allocation_preview(UUID(salary_id)))
+    except ValueError as e:
+        return {"code": 40401, "message": str(e), "data": None}
+
+
+@router.put("/{salary_id}/cost-allocations")
+async def save_salary_cost_allocations(
+    salary_id: str,
+    data: SalaryCostAllocationSaveRequest,
+    db=Depends(get_db),
+    current_user=Depends(require_permission('salary:calculate')),
+):
+    try:
+        return success(await SalaryAccountingService(db).save_allocations(
+            UUID(salary_id),
+            data.model_dump(mode="python"),
+            current_user.id,
+        ))
+    except ValueError as e:
+        await db.rollback()
+        return {"code": 40001, "message": str(e), "data": None}
+
+
+@router.get("/{salary_id}/payment-history")
+async def salary_payment_history(
+    salary_id: str,
+    db=Depends(get_db),
+    current_user=Depends(require_permission('salary:read')),
+):
+    try:
+        return success(await SalaryAccountingService(db).payment_history(UUID(salary_id)))
+    except ValueError as e:
+        return {"code": 40401, "message": str(e), "data": None}
+
+
+@router.get("/{salary_id}/payment-claims/candidates")
+async def salary_claim_candidates_for_salary(
+    salary_id: str,
+    db=Depends(get_db),
+    current_user=Depends(require_permission('salary:pay')),
+):
+    try:
+        return success(await SalaryAccountingService(db).claim_candidates_for_salary(UUID(salary_id)))
+    except ValueError as e:
+        return {"code": 40001, "message": str(e), "data": None}
+
+
+@router.post("/{salary_id}/payment-claims/preview")
+async def preview_salary_payment_claim(
+    salary_id: str,
+    data: SalaryClaimPreviewRequest,
+    db=Depends(get_db),
+    current_user=Depends(require_permission('salary:pay')),
+):
+    try:
+        return success(await SalaryAccountingService(db).preview_claim(
+            UUID(salary_id), data.bank_ledger_entry_id, data.amount
+        ))
+    except ValueError as e:
+        return {"code": 40001, "message": str(e), "data": None}
+
+
+@router.post("/{salary_id}/payment-claims")
+async def create_salary_payment_claim(
+    salary_id: str,
+    data: SalaryClaimCreateRequest,
+    db=Depends(get_db),
+    current_user=Depends(require_permission('salary:pay')),
+):
+    try:
+        result = await SalaryAccountingService(db).create_claim(
+            UUID(salary_id),
+            data.bank_ledger_entry_id,
+            data.amount,
+            data.request_id,
+            current_user.id,
+        )
+        return success(result)
+    except ValueError as e:
+        await db.rollback()
+        return {"code": 40001, "message": str(e), "data": None}
+
+
+@claims_router.post("/{claim_id}/void")
+async def void_salary_payment_claim(
+    claim_id: str,
+    data: SalaryClaimVoidRequest,
+    db=Depends(get_db),
+    current_user=Depends(require_permission('salary:pay')),
+):
+    try:
+        result = await SalaryAccountingService(db).void_claim(
+            UUID(claim_id), data.request_id, data.reason, current_user.id
+        )
+        return success(result)
+    except ValueError as e:
+        await db.rollback()
+        return {"code": 40001, "message": str(e), "data": None}
 
 
 @router.put("/{salary_id}")

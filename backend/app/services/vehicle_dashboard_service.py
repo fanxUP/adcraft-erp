@@ -11,6 +11,11 @@ from app.models.vehicle import (
 from app.models.user import User
 
 
+from app.services.vehicle_links import certificate_cost_rows
+
+certificate_costs = certificate_cost_rows()
+
+
 class VehicleDashboardService:
     def __init__(self, db: AsyncSession, current_user: User | None = None):
         self.db = db
@@ -114,10 +119,10 @@ class VehicleDashboardService:
 
         # 11. 本月车辆总费用
         month_insurance = float((await self.db.execute(
-            select(func.coalesce(func.sum(VehicleCertificate.amount), 0)).where(
-                VehicleCertificate.created_at >= month_start,
-                VehicleCertificate.created_at < month_end,
-                VehicleCertificate.certificate_type.in_(["compulsory_insurance", "commercial_insurance", "annual_inspection"]),
+            select(func.coalesce(func.sum(certificate_costs.amount), 0)).where(
+                certificate_costs.created_at >= month_start,
+                certificate_costs.created_at < month_end,
+                certificate_costs.certificate_type.in_(["compulsory_insurance", "commercial_insurance", "annual_inspection"]),
             )
         )).scalar() or 0)
 
@@ -133,6 +138,7 @@ class VehicleDashboardService:
 
         month_allocation = float((await self.db.execute(
             select(func.coalesce(func.sum(VehicleCostAllocation.amount), 0)).where(
+                VehicleCostAllocation.source_type == "manual",
                 VehicleCostAllocation.allocation_date >= month_start,
                 VehicleCostAllocation.allocation_date < month_end,
             )
@@ -236,6 +242,7 @@ class VehicleDashboardService:
         # 今日其他费用
         today_other = float((await self.db.execute(
             select(func.coalesce(func.sum(VehicleCostAllocation.amount), 0)).where(
+                VehicleCostAllocation.source_type == "manual",
                 VehicleCostAllocation.allocation_date >= today_start,
                 VehicleCostAllocation.allocation_date <= today_end,
             )
@@ -347,10 +354,10 @@ class VehicleDashboardService:
         )).scalar() or 0)
 
         month_insurance = float((await self.db.execute(
-            select(func.coalesce(func.sum(VehicleCertificate.amount), 0)).where(
-                VehicleCertificate.created_at >= month_start,
-                VehicleCertificate.created_at < month_end,
-                VehicleCertificate.certificate_type.in_(["compulsory_insurance", "commercial_insurance", "annual_inspection"]),
+            select(func.coalesce(func.sum(certificate_costs.amount), 0)).where(
+                certificate_costs.created_at >= month_start,
+                certificate_costs.created_at < month_end,
+                certificate_costs.certificate_type.in_(["compulsory_insurance", "commercial_insurance", "annual_inspection"]),
             )
         )).scalar() or 0)
 
@@ -366,6 +373,7 @@ class VehicleDashboardService:
 
         month_allocation = float((await self.db.execute(
             select(func.coalesce(func.sum(VehicleCostAllocation.amount), 0)).where(
+                VehicleCostAllocation.source_type == "manual",
                 VehicleCostAllocation.allocation_date >= month_start,
                 VehicleCostAllocation.allocation_date < month_end,
             )
@@ -537,6 +545,7 @@ class VehicleDashboardService:
         # 今日其他车辆费用
         today_other = float((await self.db.execute(
             select(func.coalesce(func.sum(VehicleCostAllocation.amount), 0)).where(
+                VehicleCostAllocation.source_type == "manual",
                 VehicleCostAllocation.allocation_date >= day_start,
                 VehicleCostAllocation.allocation_date <= day_end,
             )

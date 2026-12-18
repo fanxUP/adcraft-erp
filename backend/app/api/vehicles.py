@@ -2,11 +2,12 @@ import logging
 from uuid import UUID
 
 from fastapi import APIRouter, Depends, File, Form, HTTPException, Query, Request, UploadFile
+from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.database import get_db
 from app.core.permissions import (
-    require_permission,
+    require_any_permission, require_permission,
     PERM_VEHICLE_READ, PERM_VEHICLE_CREATE, PERM_VEHICLE_UPDATE, PERM_VEHICLE_DELETE,
     PERM_FINANCE_REVIEW,
 )
@@ -94,6 +95,22 @@ async def create_vehicle(
     service = _get_service(db, current_user, request)
     vehicle = await service.create_vehicle(data.model_dump(exclude_none=True))
     return success(vehicle)
+
+
+@router.get(
+    "/responsible-options",
+    dependencies=[Depends(require_any_permission(PERM_VEHICLE_CREATE, PERM_VEHICLE_UPDATE))],
+)
+async def responsible_options(
+    db: AsyncSession = Depends(get_db),
+    current_user: User = Depends(require_permission(PERM_VEHICLE_READ)),
+):
+    rows = await db.execute(
+        select(User.id, User.real_name)
+        .where(User.is_active.is_(True), User.deleted_at.is_(None))
+        .order_by(User.real_name, User.id)
+    )
+    return success([{"id": str(uid), "real_name": name or f"用户 {str(uid)[:8]}"} for uid, name in rows])
 
 
 @router.get("/{vehicle_id}")

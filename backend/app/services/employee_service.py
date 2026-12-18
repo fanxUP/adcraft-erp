@@ -9,6 +9,7 @@ from app.services.user_service import UserService
 from app.models.employee import Employee
 from app.models.user import User
 from app.services.attendance_summary_service import business_today
+from app.services.vehicle_people import close_assignments
 
 logger = logging.getLogger(__name__)
 
@@ -83,6 +84,8 @@ class EmployeeService:
         _convert_license_expire_date(data)
         employee = await self.repo.update(e, data)
         is_active = employee.employment_status == "active" and employee.is_active is True
+        if not is_active or employee.resignation_date:
+            await close_assignments(self.db, employee.id, employee.resignation_date or business_today())
         if was_active and not is_active:
             await self._disable_linked_user(employee)
         if previous[2] != employee.employment_status and employee.employment_status == "resigned":
@@ -229,6 +232,7 @@ class EmployeeService:
         e = await self.repo.get_by_id(eid)
         if not e: return False
         await self.repo.soft_delete(e)
+        await close_assignments(self.db, e.id, business_today())
         await self._disable_linked_user(e)
         return True
 

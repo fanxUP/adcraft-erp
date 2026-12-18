@@ -18,11 +18,15 @@ class VehicleFinanceService(VehicleServiceBase):
     async def list_fuel_records(self, page=1, page_size=20, vehicle_id=None, driver_id=None, status=None):
         skip = (page - 1) * page_size
         records, total = await self.repo.list_fuel_records(skip, page_size, vehicle_id, driver_id, status)
-        return [self._fuel_to_dict(r) for r in records], total
+        from app.services.vehicle_links import annotate
+        return await annotate(self.db, "fuel", [self._fuel_to_dict(r) for r in records]), total
 
     async def get_fuel_record(self, record_id: UUID) -> dict | None:
         r = await self.repo.get_fuel_record_by_id(record_id)
-        return self._fuel_to_dict(r) if r else None
+        if not r:
+            return None
+        from app.services.vehicle_links import annotate
+        return (await annotate(self.db, "fuel", [self._fuel_to_dict(r)]))[0]
 
     async def create_fuel_record(self, data: dict) -> dict:
         from datetime import datetime
@@ -42,9 +46,12 @@ class VehicleFinanceService(VehicleServiceBase):
             action=ACTION_CREATE, ip_address=self.ip_address,
             after_data=self._fuel_to_dict(r),
         )
-        return self._fuel_to_dict(r)
+        from app.services.vehicle_links import annotate
+        return (await annotate(self.db, "fuel", [self._fuel_to_dict(r)]))[0]
 
     async def update_fuel_record(self, record_id: UUID, data: dict) -> dict:
+        from app.services.vehicle_links import guard
+        await guard(self.db, "fuel", record_id)
         from datetime import datetime
         r = await self.repo.get_fuel_record_by_id(record_id)
         if not r:
@@ -67,7 +74,8 @@ class VehicleFinanceService(VehicleServiceBase):
             action=ACTION_UPDATE, ip_address=self.ip_address,
             before_data=before, after_data=self._fuel_to_dict(r),
         )
-        return self._fuel_to_dict(r)
+        from app.services.vehicle_links import annotate
+        return (await annotate(self.db, "fuel", [self._fuel_to_dict(r)]))[0]
 
     async def review_fuel_record(self, record_id: UUID, status: str, remark: str | None = None) -> dict:
         r = await self.repo.get_fuel_record_by_id(record_id)
@@ -90,7 +98,8 @@ class VehicleFinanceService(VehicleServiceBase):
             action=ACTION_STATUS_CHANGE, ip_address=self.ip_address,
             before_data=before, after_data=self._fuel_to_dict(r),
         )
-        return self._fuel_to_dict(r)
+        from app.services.vehicle_links import annotate
+        return (await annotate(self.db, "fuel", [self._fuel_to_dict(r)]))[0]
 
     def _fuel_to_dict(self, r) -> dict:
         return {
@@ -123,11 +132,15 @@ class VehicleFinanceService(VehicleServiceBase):
     async def list_maintenance_records(self, page=1, page_size=20, vehicle_id=None, maintenance_type=None, status=None):
         skip = (page - 1) * page_size
         records, total = await self.repo.list_maintenance_records(skip, page_size, vehicle_id, maintenance_type, status)
-        return [self._maintenance_to_dict(r) for r in records], total
+        from app.services.vehicle_links import annotate
+        return await annotate(self.db, "maintenance", [self._maintenance_to_dict(r) for r in records]), total
 
     async def get_maintenance_record(self, record_id: UUID) -> dict | None:
         r = await self.repo.get_maintenance_record_by_id(record_id)
-        return self._maintenance_to_dict(r) if r else None
+        if not r:
+            return None
+        from app.services.vehicle_links import annotate
+        return (await annotate(self.db, "maintenance", [self._maintenance_to_dict(r)]))[0]
 
     async def create_maintenance_record(self, data: dict) -> dict:
         from datetime import datetime
@@ -147,9 +160,12 @@ class VehicleFinanceService(VehicleServiceBase):
             action=ACTION_CREATE, ip_address=self.ip_address,
             after_data=self._maintenance_to_dict(r),
         )
-        return self._maintenance_to_dict(r)
+        from app.services.vehicle_links import annotate
+        return (await annotate(self.db, "maintenance", [self._maintenance_to_dict(r)]))[0]
 
     async def update_maintenance_record(self, record_id: UUID, data: dict) -> dict:
+        from app.services.vehicle_links import guard
+        await guard(self.db, "maintenance", record_id)
         from datetime import datetime
         r = await self.repo.get_maintenance_record_by_id(record_id)
         if not r:
@@ -172,7 +188,8 @@ class VehicleFinanceService(VehicleServiceBase):
             action=ACTION_UPDATE, ip_address=self.ip_address,
             before_data=before, after_data=self._maintenance_to_dict(r),
         )
-        return self._maintenance_to_dict(r)
+        from app.services.vehicle_links import annotate
+        return (await annotate(self.db, "maintenance", [self._maintenance_to_dict(r)]))[0]
 
     async def review_maintenance_record(self, record_id: UUID, status: str, remark: str | None = None) -> dict:
         r = await self.repo.get_maintenance_record_by_id(record_id)
@@ -195,7 +212,8 @@ class VehicleFinanceService(VehicleServiceBase):
             action=ACTION_STATUS_CHANGE, ip_address=self.ip_address,
             before_data=before, after_data=self._maintenance_to_dict(r),
         )
-        return self._maintenance_to_dict(r)
+        from app.services.vehicle_links import annotate
+        return (await annotate(self.db, "maintenance", [self._maintenance_to_dict(r)]))[0]
 
     def _maintenance_to_dict(self, r) -> dict:
         return {
@@ -235,6 +253,8 @@ class VehicleFinanceService(VehicleServiceBase):
 
     async def create_cost_allocation(self, data: dict) -> dict:
         self._coerce_uuid_fields(data, ("vehicle_id", "dispatch_id", "related_order_id", "related_install_task_id"))
+        from app.services.vehicle_links import allocate
+        await allocate(self.db, data)
         r = await self.repo.create_cost_allocation(data)
         await log_operation(
             db=self.db, user_id=self.current_user.id if self.current_user else None,

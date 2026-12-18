@@ -13,6 +13,7 @@ MAIN_BUSINESS_INCOME = "主营业务收入"
 
 
 class BankLedgerEntry(Base, TimestampMixin):
+    pending_reason: Mapped[str | None] = mapped_column(String(255))
     __tablename__ = "bank_ledger_entries"
     __table_args__ = (
         CheckConstraint(

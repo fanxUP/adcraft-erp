@@ -1,7 +1,7 @@
 <template>
   <AppPage>
     <PageHeader title="用车申请" description="统一查看申请、审批、派车和取消状态。">
-      <template #actions><el-button @click="handleCreate" type="primary">新建申请</el-button></template>
+      <template #actions><el-button v-if="authStore.can('vehicle:create')" @click="handleCreate" type="primary">新建申请</el-button></template>
     </PageHeader>
 
     <PageToolbar aria-label="用车申请筛选">
@@ -33,11 +33,11 @@
       <el-table-column label="操作" width="200" fixed="right">
         <template #default="{ row }">
           <el-button text type="primary" @click="handleView(row)">查看</el-button>
-          <el-button v-if="row.status === 'draft' || row.status === 'rejected'" text type="primary" @click="handleEdit(row)">编辑</el-button>
-          <el-button v-if="row.status === 'draft' || row.status === 'rejected'" text type="success" @click="handleSubmit(row)">提交</el-button>
-          <el-button v-if="row.status === 'pending'" text type="success" @click="handleApprove(row)">通过</el-button>
-          <el-button v-if="row.status === 'pending'" text type="warning" @click="handleReject(row)">驳回</el-button>
-          <el-button v-if="!['cancelled', 'completed', 'dispatched'].includes(row.status)" text type="danger" @click="handleCancel(row)">取消</el-button>
+          <el-button v-if="canUpdate && (row.status === 'draft' || row.status === 'rejected')" text type="primary" @click="handleEdit(row)">编辑</el-button>
+          <el-button v-if="canUpdate && (row.status === 'draft' || row.status === 'rejected')" text type="success" @click="handleSubmit(row)">提交</el-button>
+          <el-button v-if="canUpdate && row.status === 'pending'" text type="success" @click="handleApprove(row)">通过</el-button>
+          <el-button v-if="canUpdate && row.status === 'pending'" text type="warning" @click="handleReject(row)">驳回</el-button>
+          <el-button v-if="canUpdate && !['cancelled', 'completed', 'dispatched'].includes(row.status)" text type="danger" @click="handleCancel(row)">取消</el-button>
         </template>
       </el-table-column>
       </el-table>
@@ -134,6 +134,7 @@
 </template>
 
 <script setup lang="ts">
+import { useAuthStore } from '@/stores/auth'
 import { formatDateTime } from '@/utils/datetime'
 import { ref, reactive, computed, onMounted } from 'vue'
 import { ElMessage, ElMessageBox } from 'element-plus'
@@ -151,6 +152,8 @@ import {
 } from '@/api/vehicleUseRequests'
 import { AppPage, DataTableShell, PageHeader, PageToolbar, StatePanel } from '@/components/ui'
 
+const authStore = useAuthStore()
+const canUpdate = computed(() => authStore.can('vehicle:update'))
 const list = ref<VehicleUseRequestResponse[]>([])
 const total = ref(0)
 const page = ref(1)

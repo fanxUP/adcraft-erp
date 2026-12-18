@@ -1,8 +1,10 @@
 """高空作业车台账模块 — Pydantic Schemas"""
 
-from datetime import datetime
-from typing import Optional
-from pydantic import BaseModel
+from datetime import date, datetime
+from decimal import Decimal
+from typing import Literal, Optional
+from uuid import UUID
+from pydantic import BaseModel, ConfigDict, Field
 
 
 # ── 高空车档案 ──────────────────────────────────────────────────────────────
@@ -40,6 +42,7 @@ class AerialVehicleUpdate(BaseModel):
 # ── 人员 ──────────────────────────────────────────────────────────────────
 
 class AerialPersonnelCreate(BaseModel):
+    employee_id: Optional[str] = None
     name: str
     phone: Optional[str] = None
     license_no: Optional[str] = None
@@ -52,6 +55,7 @@ class AerialPersonnelCreate(BaseModel):
 
 
 class AerialPersonnelUpdate(BaseModel):
+    employee_id: Optional[str] = None
     name: Optional[str] = None
     phone: Optional[str] = None
     license_no: Optional[str] = None
@@ -65,10 +69,18 @@ class AerialPersonnelUpdate(BaseModel):
 
 # ── 每日出车台账 ────────────────────────────────────────────────────────────
 
+class AerialLedgerParticipantInput(BaseModel):
+    personnel_id: str
+    role: Literal["operator", "driver", "assistant", "technician"] = "assistant"
+    work_start_time: Optional[datetime] = None
+    work_end_time: Optional[datetime] = None
+    allowance_basis: Optional[dict] = None
+
 class AerialLedgerCreate(BaseModel):
     work_date: datetime
     aerial_vehicle_id: str
     personnel_id: str
+    participants: Optional[list[AerialLedgerParticipantInput]] = None
     assistant_names: Optional[str] = None
     customer_name: Optional[str] = None
     contact_name: Optional[str] = None
@@ -105,6 +117,7 @@ class AerialLedgerUpdate(BaseModel):
     work_date: Optional[datetime] = None
     aerial_vehicle_id: Optional[str] = None
     personnel_id: Optional[str] = None
+    participants: Optional[list[AerialLedgerParticipantInput]] = None
     assistant_names: Optional[str] = None
     customer_name: Optional[str] = None
     contact_name: Optional[str] = None
@@ -200,6 +213,7 @@ class AerialPersonnelWageUpdate(BaseModel):
 # ── 车辆费用 ────────────────────────────────────────────────────────────────
 
 class AerialVehicleCostCreate(BaseModel):
+    summary: Optional[str] = None
     aerial_vehicle_id: str
     ledger_id: Optional[str] = None
     cost_date: datetime
@@ -217,6 +231,9 @@ class AerialVehicleCostCreate(BaseModel):
 
 
 class AerialVehicleCostUpdate(BaseModel):
+    summary: Optional[str] = None
+    ledger_id: Optional[str] = None
+    aerial_vehicle_id: Optional[str] = None
     cost_date: Optional[datetime] = None
     cost_type: Optional[str] = None
     amount: Optional[float] = None
@@ -308,3 +325,58 @@ class AerialAgentDraftConfirm(BaseModel):
 class AerialAgentDraftReject(BaseModel):
     """拒绝草稿请求"""
     reason: Optional[str] = None
+
+
+class AerialReceiptAllocationInput(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    ledger_id: UUID
+    amount: Decimal = Field(gt=0, max_digits=12, decimal_places=2)
+    settlement_id: UUID | None = None
+
+
+class AerialReceiptPreviewInput(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    bank_entry_id: UUID
+    allocations: list[AerialReceiptAllocationInput] = Field(min_length=1, max_length=50)
+
+
+class AerialReceiptMatchInput(AerialReceiptPreviewInput):
+    request_id: UUID
+    version: str = Field(min_length=32, max_length=64)
+    reason: str = Field(min_length=1, max_length=500)
+
+
+class AerialReceiptNewPreviewInput(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    account_id: UUID
+    entry_date: date
+    amount: Decimal = Field(gt=0, max_digits=12, decimal_places=2)
+    allocations: list[AerialReceiptAllocationInput] = Field(min_length=1, max_length=50)
+
+
+class AerialReceiptRegisterInput(AerialReceiptNewPreviewInput):
+    request_id: UUID
+    version: str = Field(min_length=32, max_length=64)
+    reason: str = Field(min_length=1, max_length=500)
+    counterparty_name: str | None = Field(default=None, max_length=255)
+    summary: str = Field(default="高空作业收款", min_length=1, max_length=255)
+
+
+class AerialReceiptRefundPreviewInput(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    account_id: UUID
+    entry_date: date
+    amount: Decimal = Field(gt=0, max_digits=12, decimal_places=2)
+
+
+class AerialReceiptRefundInput(AerialReceiptRefundPreviewInput):
+    request_id: UUID
+    version: str = Field(min_length=32, max_length=64)
+    reason: str = Field(min_length=1, max_length=500)
+    counterparty_name: str | None = Field(default=None, max_length=255)
+    summary: str = Field(default="高空作业收款退款", min_length=1, max_length=255)
+
+
+class AerialReceiptReverseInput(BaseModel):
+    model_config = ConfigDict(extra="forbid", str_strip_whitespace=True)
+    reason: str = Field(min_length=1, max_length=500)

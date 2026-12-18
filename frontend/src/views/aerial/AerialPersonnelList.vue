@@ -20,7 +20,7 @@
         <template #default="{ row }"><span :style="{ color: isExpiredSoon(row.license_expire_date) ? 'var(--el-color-danger)' : '' }">{{ row.license_expire_date || '-' }}</span></template>
       </el-table-column>
       <el-table-column prop="is_external" label="外协" width="80">
-        <template #default="{ row }"><el-tag :type="row.is_external ? 'warning' : 'info'" size="small">{{ row.is_external ? '外协' : '内部' }}</el-tag></template>
+        <template #default="{ row }"><el-tag :type="row.is_external ? 'warning' : 'info'" size="small">{{ row.is_external ? '外协' : row.employee_id ? '内部' : '待核' }}</el-tag></template>
       </el-table-column>
       <el-table-column prop="status" label="状态" width="100">
         <template #default="{ row }"><el-tag :type="row.status === 'active' ? 'success' : 'danger'" size="small">{{ row.status === 'active' ? '在职' : '停用' }}</el-tag></template>
@@ -104,7 +104,8 @@
           </div>
           <div v-else style="color: var(--ad-text-secondary); font-size: 13px">暂无附件</div>
         </template>
-        <el-form-item label="外协人员"><el-switch v-model="form.is_external" /></el-form-item>
+        <el-form-item v-if="!form.is_external" label="绑定员工" :required="!editingId"><VehicleEmployeeSelect v-model="form.employee_id" :label="form.name" @choose="form.name = $event" /></el-form-item>
+        <el-form-item label="外协人员"><el-switch v-model="form.is_external" @change="form.employee_id = ''" /></el-form-item>
         <el-form-item label="备注"><el-input v-model="form.remark" /></el-form-item>
       </el-form>
       <template #footer><el-button @click="dialogVisible = false">取消</el-button><el-button @click="handleSave" :loading="saving" type="primary">保存</el-button></template>
@@ -113,6 +114,7 @@
 </template>
 
 <script setup lang="ts">
+import VehicleEmployeeSelect from "@/components/VehicleEmployeeSelect.vue"
 import { ref, reactive, computed, onMounted } from 'vue'
 import { ElMessage, ElMessageBox } from 'element-plus'
 import type { UploadRequestOptions } from 'element-plus'
@@ -145,7 +147,7 @@ const keyword = ref(''); const editingId = ref<string | null>(null)
 const GENDER_LABELS: Record<string, string> = Object.fromEntries(GENDER_OPTIONS.map((g) => [g.value, g.label]))
 
 const form = reactive({
-  name: '', phone: '', gender: '', ethnicity: '', license_no: '', license_type: '', license_expire_date: '', is_external: false, remark: '',
+  employee_id: '', name: '', phone: '', gender: '', ethnicity: '', license_no: '', license_type: '', license_expire_date: '', is_external: false, remark: '',
   id_card_no: '', id_card_front_url: '', id_card_back_url: '',
   bank_card_no: '', bank_name: '', bank_account_name: '',
 })
@@ -167,7 +169,7 @@ async function fetchData() {
 function handleCreate() {
   editingId.value = null
   attachments.value = []
-  Object.assign(form, { name: '', phone: '', gender: '', ethnicity: '', license_no: '', license_type: '', license_expire_date: '', is_external: false, remark: '', id_card_no: '', id_card_front_url: '', id_card_back_url: '', bank_card_no: '', bank_name: '', bank_account_name: '' })
+  Object.assign(form, { employee_id: '', name: '', phone: '', gender: '', ethnicity: '', license_no: '', license_type: '', license_expire_date: '', is_external: false, remark: '', id_card_no: '', id_card_front_url: '', id_card_back_url: '', bank_card_no: '', bank_name: '', bank_account_name: '' })
   dialogVisible.value = true
 }
 
@@ -175,7 +177,7 @@ async function handleEdit(row: AerialPersonnel) {
   editingId.value = row.id
   attachments.value = []
   Object.assign(form, {
-    name: row.name, phone: row.phone, gender: row.gender || '', ethnicity: row.ethnicity || '', license_no: row.license_no, license_type: row.license_type,
+    employee_id: row.employee_id || '', name: row.name, phone: row.phone, gender: row.gender || '', ethnicity: row.ethnicity || '', license_no: row.license_no, license_type: row.license_type,
     license_expire_date: row.license_expire_date, is_external: row.is_external, remark: row.remark,
     id_card_no: row.id_card_no || '', id_card_front_url: row.id_card_front_url || '', id_card_back_url: row.id_card_back_url || '',
     bank_card_no: row.bank_card_no || '', bank_name: row.bank_name || '', bank_account_name: row.bank_account_name || '',
@@ -185,6 +187,10 @@ async function handleEdit(row: AerialPersonnel) {
 }
 
 async function handleSave() {
+  if (!editingId.value && !form.is_external && !form.employee_id) {
+    ElMessage.warning('内部人员请选择员工，外协人员请开启外协选项')
+    return
+  }
   if (!form.name.trim()) return ElMessage.warning('请填写姓名')
   saving.value = true
   try {

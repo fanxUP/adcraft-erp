@@ -77,6 +77,7 @@ def make_mock_expense(**kwargs):
     e = MagicMock()
     e.id = kwargs.get("id", SAMPLE_ORDER_ID)
     e.expense_no = kwargs.get("expense_no", "EXP20260629-0001")
+    e.pending_reason = kwargs.get("pending_reason")
     e.category = kwargs.get("category", "办公")
     e.amount = kwargs.get("amount", 1000.0)
     e.payable_amount = kwargs.get("payable_amount", 0.0)
@@ -666,6 +667,12 @@ def expense_service(mock_expense_repo):
                     return SimpleNamespace(id=SAMPLE_USER_ID, is_active=True)
                 return 0
             db.scalar = AsyncMock(side_effect=scalar)
+            # Empty annotation queries return synchronous SQLAlchemy result objects.
+            db.scalars.return_value = MagicMock()
+            db.scalars.return_value.all.return_value = []
+            db.execute.return_value = MagicMock()
+            db.execute.return_value.mappings.return_value.first.return_value = None
+            db.execute.return_value.mappings.return_value.all.return_value = []
             svc = ExpenseService(db)
             svc.repo = mock_expense_repo
             svc.payable_service = payable_service

@@ -1,10 +1,14 @@
 from datetime import UTC, datetime
 from uuid import UUID
 
-from sqlalchemy import func, select
+from sqlalchemy import and_, func, or_, select
 
+from app.services.vehicle_people import check_dispatch
+from app.models.attendance import AttendanceBusinessSource
 from app.models.vehicle import (
+    VehicleDriver,
     VehicleDispatch,
+    VehicleTripRecord,
     VehicleUseRequest,
 )
 from app.services.operation_log_service import (
@@ -266,6 +270,7 @@ class VehicleDispatchService(VehicleServiceBase):
 
         # Validate driver if provided
         if data.get("driver_id"):
+            await check_dispatch(self.db, VehicleDriver, data["driver_id"], data.get("planned_start_time"))
             driver = await self.repo.get_driver_by_id(UUID(data["driver_id"]))
             if not driver:
                 raise ValueError("司机不存在")
@@ -328,7 +333,7 @@ class VehicleDispatchService(VehicleServiceBase):
         return self._dispatch_to_dict(d)
 
     async def update_dispatch(self, dispatch_id: UUID, data: dict) -> dict:
-        d = await self.repo.get_dispatch_by_id(dispatch_id)
+        d = await self.repo.get_dispatch_by_id(dispatch_id, lock=True)
         if not d:
             raise ValueError("派车单不存在")
         if d.status not in ("assigned",):
@@ -337,6 +342,7 @@ class VehicleDispatchService(VehicleServiceBase):
         # Check vehicle conflict if time or vehicle changed
         vehicle_id = UUID(data["vehicle_id"]) if data.get("vehicle_id") else d.vehicle_id
         planned_start = data.get("planned_start_time") or d.planned_start_time
+        await check_dispatch(self.db, VehicleDriver, data.get("driver_id", d.driver_id), planned_start)
         planned_return = data.get("planned_return_time") or d.planned_return_time
         if planned_start and planned_return:
             if isinstance(planned_start, str):
@@ -371,7 +377,7 @@ class VehicleDispatchService(VehicleServiceBase):
         return self._dispatch_to_dict(d)
 
     async def cancel_dispatch(self, dispatch_id: UUID) -> dict:
-        d = await self.repo.get_dispatch_by_id(dispatch_id)
+        d = await self.repo.get_dispatch_by_id(dispatch_id, lock=True)
         if not d:
             raise ValueError("派车单不存在")
         if d.status in ("cancelled", "completed"):
@@ -413,7 +419,7 @@ class VehicleDispatchService(VehicleServiceBase):
 
     async def start_dispatch(self, dispatch_id: UUID, data: dict) -> dict:
         """出车：记录出车时间和里程"""
-        d = await self.repo.get_dispatch_by_id(dispatch_id)
+        d = await self.repo.get_dispatch_by_id(dispatch_id, lock=True)
         if not d:
             raise ValueError("派车单不存在")
         if d.status != "assigned":
@@ -421,6 +427,7 @@ class VehicleDispatchService(VehicleServiceBase):
 
         before = self._dispatch_to_dict(d)
 
+        await check_dispatch(self.db, VehicleDriver, d.driver_id, data.get("start_time"))
         # 更新派车单实际出车时间
         now = _utc_now()
         d.actual_start_time = data.get("start_time") or now
@@ -468,7 +475,7 @@ class VehicleDispatchService(VehicleServiceBase):
 
     async def arrive_dispatch(self, dispatch_id: UUID, data: dict) -> dict:
         """到达现场"""
-        d = await self.repo.get_dispatch_by_id(dispatch_id)
+        d = await self.repo.get_dispatch_by_id(dispatch_id, lock=True)
         if not d:
             raise ValueError("派车单不存在")
         if d.status != "started":
@@ -502,7 +509,7 @@ class VehicleDispatchService(VehicleServiceBase):
 
     async def finish_dispatch(self, dispatch_id: UUID, data: dict) -> dict:
         """完工"""
-        d = await self.repo.get_dispatch_by_id(dispatch_id)
+        d = await self.repo.get_dispatch_by_id(dispatch_id, lock=True)
         if not d:
             raise ValueError("派车单不存在")
         if d.status != "arrived":
@@ -529,11 +536,32 @@ class VehicleDispatchService(VehicleServiceBase):
 
     async def return_dispatch(self, dispatch_id: UUID, data: dict) -> dict:
         """收车：记录收车时间和里程"""
-        d = await self.repo.get_dispatch_by_id(dispatch_id)
+        d = await self.repo.get_dispatch_by_id(dispatch_id, lock=True)
         if not d:
             raise ValueError("派车单不存在")
         if d.status not in ("completed", "arrived", "started"):
             raise ValueError(f"当前状态({d.status})不可收车")
+
+        trip_ids = select(VehicleTripRecord.id).where(VehicleTripRecord.dispatch_id == d.id)
+        confirmed_source = await self.db.scalar(
+            select(AttendanceBusinessSource.id)
+            .where(
+                AttendanceBusinessSource.status == "confirmed",
+                or_(
+                    and_(
+                        AttendanceBusinessSource.source_type == "vehicle_dispatch",
+                        AttendanceBusinessSource.source_id == d.id,
+                    ),
+                    and_(
+                        AttendanceBusinessSource.source_type == "vehicle_trip",
+                        AttendanceBusinessSource.source_id.in_(trip_ids),
+                    ),
+                ),
+            )
+            .limit(1)
+        )
+        if confirmed_source:
+            raise ValueError("该派车业务依据已由人事确认，不能再修改收车信息")
 
         before = self._dispatch_to_dict(d)
 

@@ -2,6 +2,7 @@
   <div class="vehicle-reports">
     <!-- 筛选栏 -->
     <div class="filter-bar">
+      <VehicleMatches />
       <el-select v-model="selectedYear" placeholder="年份" style="width: 120px" @change="loadAll">
         <el-option v-for="y in yearOptions" :key="y" :label="y + '年'" :value="y" />
       </el-select>
@@ -292,10 +293,14 @@
       </el-table>
       <el-empty v-if="!orderCosts.length" description="暂无订单车辆成本数据" />
     </el-card>
+    <FinancePerformancePanel v-if="auth.can('finance:view_cost')" object-type="vehicle" />
   </div>
 </template>
 
 <script setup lang="ts">
+import VehicleMatches from '@/components/payments/VehicleMatches.vue'
+import FinancePerformancePanel from '@/components/finance/FinancePerformancePanel.vue'
+import { useAuthStore } from '@/stores/auth'
 import { ref, computed, onMounted } from 'vue'
 import { Refresh, Van, Odometer, Money, TrendCharts } from '@element-plus/icons-vue'
 import {
@@ -314,6 +319,8 @@ import {
   type OrderCostItem,
   type CostTypeItem,
 } from '@/api/vehicles'
+
+const auth = useAuthStore()
 
 const now = new Date()
 const selectedYear = ref(now.getFullYear())

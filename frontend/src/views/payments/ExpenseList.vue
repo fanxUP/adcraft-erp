@@ -1,5 +1,6 @@
 <template>
   <AppPage>
+      <VehicleMatches />
     <template #header>
       <PageHeader
         title="支出"
@@ -53,10 +54,11 @@
           <el-col :xs="24" :sm="12">
             <el-form-item label="分类">
               <el-select v-model="form.category" placeholder="选择分类（可选）" clearable style="width: 100%">
-                <el-option v-for="c in CATEGORIES" :key="c" :label="c" :value="c" />
+                <el-option v-for="c in new Set([...CATEGORIES,...categories.filter(v=>v.vehicle_scope && v.vehicle_scope!=='none').map(v=>v.name)])" :key="c" :label="c" :value="c" />
               </el-select>
             </el-form-item>
           </el-col>
+          <el-col :span="24"><FinanceOwnership v-model="ownership" :category="categories.find(c=>c.name===form.category)" /></el-col>
           <el-col v-if="canUseSupplier" :span="24">
             <el-form-item label="供应商（可选）">
               <el-select
@@ -200,6 +202,13 @@
 </template>
 
 <script setup lang="ts">
+import VehicleMatches from '@/components/payments/VehicleMatches.vue'
+import FinanceOwnership from '@/components/payments/FinanceOwnership.vue'
+import {draft,payload as linkPayload} from '@/api/vehicleFinance'
+const ownership=ref(draft())
+import {getFinanceCategories,type FinanceCategoryOption} from '@/api/financeCategories'
+const categories=ref<FinanceCategoryOption[]>([])
+onMounted(async()=>{categories.value=await getFinanceCategories()})
 import { getErrorMessage } from '@/utils/error'
 import PaymentAccountSelect from '@/components/payments/PaymentAccountSelect.vue'
 import { businessToday, formatDate } from '@/utils/datetime'
@@ -298,6 +307,7 @@ let expenseAttachmentSequence = 0
 const totalAmount = computed(() => roundMoney(Number(form.paid_amount || 0) + Number(form.payable_amount || 0)))
 
 function resetForm() {
+  ownership.value=draft()
   clearExpenseAttachmentState()
   Object.assign(form, { category: '', payment_account_id: '', payment_method: '', paid_amount: 0, supplier_id: '', payable_amount: 0, expense_date: '', description: '' })
   isEditing.value = false
@@ -329,6 +339,7 @@ function openEdit(row: ExpenseResponse) {
   resetForm()
   isEditing.value = true
   editingId.value = row.id
+  ownership.value=draft(row)
   form.category = row.category || ''
   form.payment_account_id = row.payment_account_id || ''
   form.payment_method = row.payment_method || ''
@@ -599,7 +610,8 @@ async function handleSave() {
     let savedExpense: ExpenseResponse
     if (isEditing.value) {
       const payload = {
-        ...(form.category ? { category: form.category } : {}),
+        ...linkPayload(ownership.value),
+        category: form.category || '',
         ...(authStore.can('company_account:select') ? { payment_account_id: form.payment_account_id || null } : {}),
         payment_method: form.payment_method || null,
         amount: normalizedAmounts.amount,
@@ -613,6 +625,7 @@ async function handleSave() {
       ElMessage.success('支出已更新')
     } else {
       savedExpense = await createExpense({
+        ...linkPayload(ownership.value),
         amount: normalizedAmounts.amount,
         paid_amount: form.paid_amount,
         payable_amount: normalizedAmounts.payable_amount,

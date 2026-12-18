@@ -9,6 +9,7 @@ from uuid import UUID
 
 from sqlalchemy import exists, DateTime, Numeric, String, and_, case, cast, func, literal, or_, select, union_all
 
+from app.services import vehicle_finance as vf
 from app.core.permissions import user_has_permission
 from app.models.business_document import BusinessDocument
 from app.models.outsource import OutsourcePayment, OutsourceTask, OutsourceVendor
@@ -33,6 +34,7 @@ class ExpenditureFilters:
     payment_account_id: UUID | None = None
     account_unassigned: bool = False
     outstanding_only: bool = False
+    ownership: dict | None = None
 
     def __post_init__(self):
         if self.source_type not in (None, "expense", "project_cost", "outsource"):
@@ -469,7 +471,14 @@ class ExpenditureService:
             table = self._with_payment_accounts(self._disbursements(ledger))
         # Reuse one projection and one statement snapshot for page + totals.
         # A concurrent payment cannot land between the summary and list reads.
-        table = select(table).where(*self._predicates(table, filters, view, dates=False)).cte("expenditure_view")
+        table = (
+            select(table)
+            .where(
+                *self._predicates(table, filters, view, dates=False),
+                *vf.expense_conditions(table, filters.ownership or {}),
+            )
+            .cte("expenditure_view")
+        )
         predicates = self._predicates(table, filters, view)
         totals = [func.count().label("total"), func.coalesce(func.sum(table.c.amount), 0).label("amount")]
         if view == "ledger":
@@ -512,6 +521,7 @@ class ExpenditureService:
                 elif isinstance(value, Decimal):
                     row[key] = float(value)
             rows.append(row)
+        await vf.decorate(self.db, rows)
         return {"items": rows, "total": first["summary_total"], "page": page,
                 "page_size": page_size, "summary": summary, "available_sources": sources}
 

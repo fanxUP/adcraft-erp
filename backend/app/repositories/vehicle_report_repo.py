@@ -6,8 +6,13 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.models.vehicle import (
     Vehicle, VehicleDriver, VehicleDispatch, VehicleTripRecord,
     VehicleFuelRecord, VehicleMaintenanceRecord, VehicleCostAllocation,
-    VehicleCertificate, VehicleIncident, VehicleUseRequest,
+    VehicleIncident, VehicleUseRequest,
 )
+
+
+from app.services.vehicle_links import certificate_cost_rows
+
+certificate_costs = certificate_cost_rows()
 
 
 class VehicleReportRepository:
@@ -81,10 +86,10 @@ class VehicleReportRepository:
 
         # 本月保险年检费
         month_insurance = (await self.db.execute(
-            select(func.coalesce(func.sum(VehicleCertificate.amount), 0)).where(
-                VehicleCertificate.created_at >= month_start,
-                VehicleCertificate.created_at < month_end,
-                VehicleCertificate.certificate_type.in_(["compulsory_insurance", "commercial_insurance", "annual_inspection"]),
+            select(func.coalesce(func.sum(certificate_costs.amount), 0)).where(
+                certificate_costs.created_at >= month_start,
+                certificate_costs.created_at < month_end,
+                certificate_costs.certificate_type.in_(["compulsory_insurance", "commercial_insurance", "annual_inspection"]),
             )
         )).scalar() or 0
 
@@ -102,6 +107,7 @@ class VehicleReportRepository:
         # 本月手动分摊费用
         month_allocation = (await self.db.execute(
             select(func.coalesce(func.sum(VehicleCostAllocation.amount), 0)).where(
+                VehicleCostAllocation.source_type == "manual",
                 VehicleCostAllocation.allocation_date >= month_start,
                 VehicleCostAllocation.allocation_date < month_end,
             )
@@ -171,16 +177,16 @@ class VehicleReportRepository:
         # 各车辆保险年检费
         cert_q = (
             select(
-                VehicleCertificate.vehicle_id,
-                func.coalesce(func.sum(VehicleCertificate.amount), 0).label("insurance_cost"),
+                certificate_costs.vehicle_id,
+                func.coalesce(func.sum(certificate_costs.amount), 0).label("insurance_cost"),
             )
-            .where(VehicleCertificate.certificate_type.in_(["compulsory_insurance", "commercial_insurance", "annual_inspection"]))
+            .where(certificate_costs.certificate_type.in_(["compulsory_insurance", "commercial_insurance", "annual_inspection"]))
         )
         if date_start:
-            cert_q = cert_q.where(VehicleCertificate.created_at >= date_start)
+            cert_q = cert_q.where(certificate_costs.created_at >= date_start)
         if date_end:
-            cert_q = cert_q.where(VehicleCertificate.created_at < date_end)
-        cert_q = cert_q.group_by(VehicleCertificate.vehicle_id)
+            cert_q = cert_q.where(certificate_costs.created_at < date_end)
+        cert_q = cert_q.group_by(certificate_costs.vehicle_id)
 
         # 各车辆违章/事故费
         incident_q = (
@@ -207,7 +213,7 @@ class VehicleReportRepository:
             alloc_q = alloc_q.where(VehicleCostAllocation.allocation_date >= date_start)
         if date_end:
             alloc_q = alloc_q.where(VehicleCostAllocation.allocation_date < date_end)
-        alloc_q = alloc_q.group_by(VehicleCostAllocation.vehicle_id)
+        alloc_q = alloc_q.where(VehicleCostAllocation.source_type == "manual").group_by(VehicleCostAllocation.vehicle_id)
 
         # 各车辆里程
         mileage_q = (
@@ -482,7 +488,7 @@ class VehicleReportRepository:
             alloc_q = alloc_q.where(VehicleCostAllocation.allocation_date >= date_start)
         if date_end:
             alloc_q = alloc_q.where(VehicleCostAllocation.allocation_date < date_end)
-        alloc_q = alloc_q.group_by(VehicleCostAllocation.cost_type)
+        alloc_q = alloc_q.where(VehicleCostAllocation.source_type == "manual").group_by(VehicleCostAllocation.cost_type)
 
         alloc_rows = (await self.db.execute(alloc_q)).all()
         result = [{"cost_type": r[0], "amount": round(float(r[1]), 2)} for r in alloc_rows]
@@ -496,9 +502,14 @@ class VehicleReportRepository:
         if date_end:
             fuel_q = fuel_q.where(VehicleFuelRecord.fuel_time < date_end)
         fuel_total = float((await self.db.execute(fuel_q)).scalar() or 0)
-        existing_types = {r["cost_type"] for r in result}
-        if "fuel" not in existing_types and fuel_total > 0:
-            result.append({"cost_type": "fuel", "amount": fuel_total})
+        def combine(kind, amount):
+            for row in result:
+                if row["cost_type"] == kind:
+                    row["amount"] = round(row["amount"] + amount, 2)
+                    return
+            result.append({"cost_type": kind, "amount": amount})
+        if fuel_total > 0:
+            combine("fuel", fuel_total)
 
         # 补充维修费
         maint_q = select(func.coalesce(func.sum(VehicleMaintenanceRecord.amount), 0)).where(
@@ -509,20 +520,20 @@ class VehicleReportRepository:
         if date_end:
             maint_q = maint_q.where(VehicleMaintenanceRecord.maintenance_date < date_end)
         maint_total = float((await self.db.execute(maint_q)).scalar() or 0)
-        if "maintenance" not in existing_types and maint_total > 0:
-            result.append({"cost_type": "maintenance", "amount": maint_total})
+        if maint_total > 0:
+            combine("maintenance", maint_total)
 
         # 补充保险年检
-        cert_q = select(func.coalesce(func.sum(VehicleCertificate.amount), 0)).where(
-            VehicleCertificate.certificate_type.in_(["compulsory_insurance", "commercial_insurance", "annual_inspection"])
+        cert_q = select(func.coalesce(func.sum(certificate_costs.amount), 0)).where(
+            certificate_costs.certificate_type.in_(["compulsory_insurance", "commercial_insurance", "annual_inspection"])
         )
         if date_start:
-            cert_q = cert_q.where(VehicleCertificate.created_at >= date_start)
+            cert_q = cert_q.where(certificate_costs.created_at >= date_start)
         if date_end:
-            cert_q = cert_q.where(VehicleCertificate.created_at < date_end)
+            cert_q = cert_q.where(certificate_costs.created_at < date_end)
         cert_total = float((await self.db.execute(cert_q)).scalar() or 0)
-        if "insurance" not in existing_types and cert_total > 0:
-            result.append({"cost_type": "insurance", "amount": cert_total})
+        if cert_total > 0:
+            combine("insurance", cert_total)
 
         # 补充违章事故
         inc_q = select(func.coalesce(func.sum(VehicleIncident.fine_amount + VehicleIncident.repair_amount), 0)).where(
@@ -533,8 +544,8 @@ class VehicleReportRepository:
         if date_end:
             inc_q = inc_q.where(VehicleIncident.incident_time < date_end)
         inc_total = float((await self.db.execute(inc_q)).scalar() or 0)
-        if "incident" not in existing_types and inc_total > 0:
-            result.append({"cost_type": "incident", "amount": inc_total})
+        if inc_total > 0:
+            combine("incident", inc_total)
 
         result.sort(key=lambda x: x["amount"], reverse=True)
         return result

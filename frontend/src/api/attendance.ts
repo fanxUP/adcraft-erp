@@ -11,6 +11,14 @@ export interface AttendanceRecordItem {
   check_in_status: string; check_out_status: string; overtime_hours?: number | null; source: string; remark?: string | null; created_at?: string | null; updated_at?: string | null
 }
 export interface EmployeeOption { id: string; employee_no: string; name: string; department?: string | null }
+export interface AttendanceBusinessSourceItem {
+  id: string; source_type: string; source_id: string; employee_id: string; employee_name: string
+  business_date: string; role: string; start_time?: string | null; end_time?: string | null
+  vehicle_label: string; source_label: string; source_snapshot: Record<string, unknown>
+  attendance_record_id?: string | null; leave_conflicts: { leave_type: string; status: string }[]
+  conflicts: string[]; status: "pending" | "confirmed" | "rejected"; decision_reason?: string | null
+  reviewed_at?: string | null
+}
 
 export function getAttendanceRules() { return get<AttendanceRuleItem[]>("/attendance/rules") }
 export function createAttendanceRule(data: Partial<AttendanceRuleItem>) { return post<AttendanceRuleItem>("/attendance/rules", data) }
@@ -29,4 +37,20 @@ export interface AttendanceMonthlyRow {
 }
 export function getAttendanceMonthly(month: string) {
   return get<{ month: string; rows: AttendanceMonthlyRow[] }>('/attendance/monthly', { params: { month } })
+}
+export function getAttendanceBusinessSources(params: { date_from?: string; date_to?: string; status?: string }) {
+  const { status, ...dates } = params
+  return get<AttendanceBusinessSourceItem[]>('/attendance/business-sources', {
+    params: status ? params : dates,
+  })
+}
+export function confirmAttendanceBusinessSource(sourceType: string, sourceId: string, reason?: string) {
+  return post<{ id: string; status: string; attendance_record_id?: string | null }>(
+    `/attendance/business-sources/${encodeURIComponent(sourceType)}/${sourceId}/confirm`, { reason },
+  )
+}
+export function rejectAttendanceBusinessSource(sourceType: string, sourceId: string, reason: string) {
+  return post<{ id: string; status: string }>(
+    `/attendance/business-sources/${encodeURIComponent(sourceType)}/${sourceId}/reject`, { reason },
+  )
 }

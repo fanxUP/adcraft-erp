@@ -14,6 +14,33 @@
     </PageHeader></template>
     <HrSectionNav group="salary" />
 
+    <el-card shadow="never" style="margin-bottom:16px">
+      <template #header>
+        <div style="display:flex;align-items:center;justify-content:space-between;gap:12px;flex-wrap:wrap">
+          <div><strong>外勤补贴、提成与出车规则草案</strong><div style="font-size:12px;color:var(--ad-text-secondary);margin-top:4px">规则须由另一名薪资授权人复核；本阶段只保存规则草案，审核通过仍保持停用，不参与工资自动计算。</div></div>
+          <el-button v-if="auth.can('salary:calculate')" type="primary" @click="openOperationRule()">新增规则草案</el-button>
+        </div>
+      </template>
+      <el-table :data="operationRules" stripe size="small" v-loading="operationLoading">
+        <el-table-column label="规则类型" width="140"><template #default="{ row }">{{ operationTypeLabel(row.rule_type) }}</template></el-table-column>
+        <el-table-column prop="name" label="名称" min-width="150" />
+        <el-table-column label="方式" width="115"><template #default="{ row }">{{ operationMethodLabel(row.calculation_method, row.amount, row.rate) }}</template></el-table-column>
+        <el-table-column prop="effective_from" label="生效日" width="110" />
+        <el-table-column label="复核状态" width="120"><template #default="{ row }"><el-tag :type="operationStatusType(row.review_status)" size="small">{{ operationStatusLabel(row.review_status) }}</el-tag></template></el-table-column>
+        <el-table-column label="自动核算" width="110"><template #default><el-tag type="info" size="small">停用</el-tag></template></el-table-column>
+        <el-table-column prop="review_reason" label="复核说明" min-width="180" show-overflow-tooltip />
+        <el-table-column label="操作" width="190" fixed="right">
+          <template #default="{ row }">
+            <el-button v-if="auth.can('salary:calculate') && ['draft','rejected'].includes(row.review_status)" link type="primary" size="small" @click="openOperationRule(row)">修正</el-button>
+            <el-button v-if="auth.can('salary:calculate') && ['draft','rejected'].includes(row.review_status)" link type="primary" size="small" @click="submitOperationRule(row)">提交复核</el-button>
+            <el-button v-if="auth.can('salary:calculate') && row.review_status === 'pending_review'" link type="success" size="small" @click="reviewOperationRule(row, 'approved')">通过</el-button>
+            <el-button v-if="auth.can('salary:calculate') && row.review_status === 'pending_review'" link type="danger" size="small" @click="reviewOperationRule(row, 'rejected')">退回</el-button>
+          </template>
+        </el-table-column>
+      </el-table>
+      <el-empty v-if="!operationLoading && !operationRules.length" description="暂无规则草案；新增的规则默认停用" :image-size="56" />
+    </el-card>
+
     <el-alert title="调整工资标准会按生效日期新增版本，原标准保留；同一员工同一生效日期不可重复，已核算工资使用保存的快照。" type="info" :closable="false" style="margin-bottom:12px" />
     <!-- 汇总 -->
     <el-row :gutter="16" style="margin-bottom:16px">
@@ -96,6 +123,24 @@
       </el-form>
       <template #footer><el-button @click="showBatchDialog=false">取消</el-button><el-button v-if="auth.can('salary:calculate')" @click="handleBatchSave" :loading="batchSaving" type="primary">批量保存</el-button></template>
     </el-dialog>
+
+    <el-dialog v-model="operationDialog" :title="operationEditingId ? '修正外勤计薪规则草案' : '新增外勤计薪规则草案'" width="620px" :close-on-click-modal="false">
+      <el-alert title="草案复核通过后仍不会改动工资结果。自动计薪须在后续接入已确认的考勤、作业和财务依据后另行启用。" type="warning" :closable="false" style="margin-bottom:14px" />
+      <el-form :model="operationForm" label-position="top">
+        <el-form-item label="规则类型" required><el-select v-model="operationForm.rule_type" style="width:100%"><el-option label="高空作业补贴" value="aerial_allowance" /><el-option label="作业提成" value="commission" /><el-option label="出车补贴" value="dispatch_allowance" /></el-select></el-form-item>
+        <el-form-item label="规则名称" required><el-input v-model="operationForm.name" maxlength="128" /></el-form-item>
+        <el-form-item label="计算方式" required><el-select v-model="operationForm.calculation_method" style="width:100%"><el-option label="固定金额" value="fixed" /><el-option label="按趟金额" value="per_trip" /><el-option label="按比例" value="percentage" /></el-select></el-form-item>
+        <div style="display:grid;grid-template-columns:1fr 1fr;gap:12px">
+          <el-form-item v-if="operationForm.calculation_method !== 'percentage'" label="金额（元）" required><el-input-number v-model="operationForm.amount" :min="0.01" :precision="2" style="width:100%" /></el-form-item>
+          <el-form-item v-else label="比例（%）" required><el-input-number v-model="operationForm.rate" :min="0.0001" :max="100" :precision="4" style="width:100%" /></el-form-item>
+          <el-form-item label="月封顶（元）"><el-input-number v-model="operationForm.monthly_cap" :min="0" :precision="2" style="width:100%" /></el-form-item>
+          <el-form-item label="生效日期" required><el-date-picker v-model="operationForm.effective_from" type="date" value-format="YYYY-MM-DD" style="width:100%" /></el-form-item>
+          <el-form-item label="结束日期"><el-date-picker v-model="operationForm.effective_to" type="date" value-format="YYYY-MM-DD" clearable style="width:100%" /></el-form-item>
+        </div>
+        <el-form-item label="政策依据与说明" required><el-input v-model="operationForm.reason" type="textarea" :rows="3" maxlength="2000" show-word-limit /></el-form-item>
+      </el-form>
+      <template #footer><el-button @click="operationDialog=false">取消</el-button><el-button type="primary" :loading="operationSaving" @click="saveOperationRule">保存停用草案</el-button></template>
+    </el-dialog>
   </AppPage>
 </template>
 
@@ -106,9 +151,15 @@ import HrSectionNav from '@/components/hr/HrSectionNav.vue'
 const auth = useAuthStore()
 
 import { ref, computed, onMounted } from "vue"
-import { getSalaryRules, type SalaryRuleItem, createSalaryRule, deleteSalaryRule } from "@/api/salaryRules"
+import {
+  getSalaryRules, type SalaryRuleItem, createSalaryRule, deleteSalaryRule,
+  getSalaryOperationRules, createSalaryOperationRule, submitSalaryOperationRule,
+  reviewSalaryOperationRule, updateSalaryOperationRule, type SalaryOperationRuleItem, type SalaryOperationRuleDraft,
+  type SalaryOperationRuleMethod, type SalaryOperationRuleType,
+} from "@/api/salaryRules"
 import { getAttendanceEmployees, type EmployeeOption } from "@/api/attendance"
 import { ElMessage, ElMessageBox } from "element-plus"
+import { getErrorMessage } from '@/utils/error'
 import { AppPage, PageHeader } from "@/components/ui"
 
 const { departmentOptions: DEPTS } = useDepartments()
@@ -158,6 +209,35 @@ const initBatchForm = {
 }
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
 const batchForm = ref<any>({ ...initBatchForm })
+
+const operationRules = ref<SalaryOperationRuleItem[]>([])
+const operationLoading = ref(false)
+const operationSaving = ref(false)
+const operationDialog = ref(false)
+const operationEditingId = ref('')
+interface OperationRuleForm {
+  rule_type: SalaryOperationRuleType
+  calculation_method: SalaryOperationRuleMethod
+  name: string
+  amount: number
+  rate: number | null
+  monthly_cap: number | null
+  effective_from: string
+  effective_to: string
+  reason: string
+}
+const initOperationForm = (): OperationRuleForm => ({
+  rule_type: 'aerial_allowance',
+  name: '',
+  calculation_method: 'fixed',
+  amount: 0,
+  rate: null as number | null,
+  monthly_cap: null as number | null,
+  effective_from: '',
+  effective_to: '',
+  reason: '',
+})
+const operationForm = ref<OperationRuleForm>(initOperationForm())
 
 /* ====== helpers ====== */
 const fmt = (v: unknown) => v != null ? Number(v).toFixed(2) : "-"
@@ -252,6 +332,96 @@ async function fetchData() {
     })
   } finally { loading.value = false }
 }
+
+async function fetchOperationRules() {
+  operationLoading.value = true
+  try { operationRules.value = await getSalaryOperationRules() || [] }
+  catch (error: unknown) { ElMessage.error(getErrorMessage(error)) }
+  finally { operationLoading.value = false }
+}
+
+function operationTypeLabel(type: SalaryOperationRuleItem['rule_type']) {
+  return { aerial_allowance: '高空作业补贴', commission: '作业提成', dispatch_allowance: '出车补贴' }[type]
+}
+function operationMethodLabel(method: SalaryOperationRuleItem['calculation_method'], amount: string | number, rate?: string | number | null) {
+  if (method === 'percentage') return `按比例 ${Number(rate || 0)}%`
+  return `${method === 'per_trip' ? '按趟' : '固定'} ¥${Number(amount || 0).toFixed(2)}`
+}
+function operationStatusLabel(status: SalaryOperationRuleItem['review_status']) {
+  return { draft: '草稿', pending_review: '待复核', approved: '已复核', rejected: '已退回' }[status]
+}
+function operationStatusType(status: SalaryOperationRuleItem['review_status']) {
+  return { draft: 'info', pending_review: 'warning', approved: 'success', rejected: 'danger' }[status]
+}
+
+function openOperationRule(row?: SalaryOperationRuleItem) {
+  operationEditingId.value = row?.id || ''
+  operationForm.value = row ? {
+    rule_type: row.rule_type,
+    name: row.name,
+    calculation_method: row.calculation_method,
+    amount: Number(row.amount || 0),
+    rate: row.rate == null ? null : Number(row.rate),
+    monthly_cap: row.monthly_cap == null ? null : Number(row.monthly_cap),
+    effective_from: row.effective_from,
+    effective_to: row.effective_to || '',
+    reason: row.reason,
+  } : initOperationForm()
+  operationDialog.value = true
+}
+
+async function saveOperationRule() {
+  if (!operationForm.value.name.trim() || !operationForm.value.effective_from || !operationForm.value.reason.trim()) {
+    ElMessage.warning('请填写规则名称、生效日期和政策依据')
+    return
+  }
+  if (operationForm.value.calculation_method === 'percentage' && !(Number(operationForm.value.rate) > 0)) {
+    ElMessage.warning('比例规则须填写大于0且不超过100的比例')
+    return
+  }
+  if (operationForm.value.calculation_method !== 'percentage' && !(operationForm.value.amount > 0)) {
+    ElMessage.warning('金额须大于0')
+    return
+  }
+  const draft: SalaryOperationRuleDraft = {
+    ...operationForm.value,
+    amount: operationForm.value.calculation_method === 'percentage' ? 0 : operationForm.value.amount,
+    rate: operationForm.value.calculation_method === 'percentage' ? operationForm.value.rate : null,
+    effective_to: operationForm.value.effective_to || null,
+  }
+  operationSaving.value = true
+  try {
+    if (operationEditingId.value) await updateSalaryOperationRule(operationEditingId.value, draft)
+    else await createSalaryOperationRule(draft)
+    ElMessage.success('规则草案已保存，仍为停用状态')
+    operationDialog.value = false
+    await fetchOperationRules()
+  } catch (error: unknown) { ElMessage.error(getErrorMessage(error)) }
+  finally { operationSaving.value = false }
+}
+
+async function submitOperationRule(row: SalaryOperationRuleItem) {
+  try {
+    await ElMessageBox.confirm('提交后需由其他薪资授权人复核。审核通过后规则仍保持停用，不参与自动工资计算。', '提交规则复核', { type: 'warning' })
+    await submitSalaryOperationRule(row.id)
+    ElMessage.success('规则已提交复核')
+    await fetchOperationRules()
+  } catch (error: unknown) {
+    if (error !== 'cancel') ElMessage.error(getErrorMessage(error))
+  }
+}
+
+async function reviewOperationRule(row: SalaryOperationRuleItem, decision: 'approved' | 'rejected') {
+  try {
+    const { value } = await ElMessageBox.prompt('填写复核说明', decision === 'approved' ? '复核通过' : '退回修改', { inputType: 'textarea', inputValidator: value => Boolean(value?.trim()) || '请填写复核说明', confirmButtonText: '提交' })
+    await reviewSalaryOperationRule(row.id, decision, value)
+    ElMessage.success(decision === 'approved' ? '复核通过；规则仍停用' : '已退回草案')
+    await fetchOperationRules()
+  } catch (error: unknown) {
+    if (error !== 'cancel' && error !== 'close') ElMessage.error(getErrorMessage(error))
+  }
+}
+
 async function loadEmps() { employees.value = (await getAttendanceEmployees()) || [] }
 
 function openEdit(r: RuleRow) {
@@ -316,7 +486,7 @@ async function handleBatchSave() {
   await fetchData()
 }
 
-onMounted(async () => { await loadEmps(); await fetchData() })
+onMounted(async () => { await loadEmps(); await Promise.all([fetchData(), fetchOperationRules()]) })
 </script>
 
 <style scoped>

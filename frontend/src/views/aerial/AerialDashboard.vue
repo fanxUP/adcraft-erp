@@ -2,7 +2,7 @@
   <div class="aerial-dashboard">
     <h2>高空作业车看板</h2>
 
-    <!-- KPI 卡片 -->
+    <p>毛利按实收扣除工资、登记垫付和直接车费计算，待收不含免费及订单内结算作业。</p>
     <el-row :gutter="16" style="margin-bottom: 20px">
       <el-col :xs="12" :sm="8" :md="6" v-for="card in overviewCards" :key="card.label" style="margin-bottom: 12px">
         <el-card shadow="hover" body-style="padding: 16px">
@@ -53,11 +53,14 @@
         </el-card>
       </el-col>
     </el-row>
+    <FinancePerformancePanel v-if="auth.can('finance:view_cost')" object-type="aerial" compact />
   </div>
 </template>
 
 <script setup lang="ts">
 import { ref, computed, onMounted } from 'vue'
+import FinancePerformancePanel from '@/components/finance/FinancePerformancePanel.vue'
+import { useAuthStore } from '@/stores/auth'
 import {
   getAerialDashboardOverview,
   getAerialDashboardToday,
@@ -66,6 +69,8 @@ import {
   type AerialLedger,
   type AerialReminder,
 } from '@/api/aerial'
+
+const auth = useAuthStore()
 
 const loading = ref(false)
 const emptySummary = {
@@ -97,6 +102,7 @@ const overviewCards = computed(() => {
     { label: '本月应收', value: `¥${m.receivable || 0}`, color: 'var(--el-color-primary)' },
     { label: '本月实收', value: `¥${m.received || 0}` },
     { label: '本月待收', value: `¥${m.unpaid || 0}`, color: m.unpaid > 0 ? 'var(--el-color-danger)' : 'var(--ad-text-secondary)' },
+    { label: '本月预计利润', value: `¥${m.estimated_profit || 0}`, color: 'var(--el-color-primary)' },
     { label: '本月毛利', value: `¥${m.gross_profit || 0}`, color: (m.gross_profit || 0) >= 0 ? 'var(--el-color-success)' : 'var(--el-color-danger)' },
   ]
 })

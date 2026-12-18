@@ -30,6 +30,11 @@ async def test_migration_preserves_rows_and_sums_grants_and_guarded_rollback(fix
     # exist at the company account migration's starting revision.
     await db.execute(text(f"ALTER TABLE {Payment.__tablename__} DROP COLUMN payment_account_id"))
     await db.execute(text(f"ALTER TABLE {Payment.__tablename__} DROP COLUMN bank_ledger_entry_id"))
+    # Reconstruct the pre-ledger schema in reverse FK order.
+    await db.execute(text("DROP TABLE vehicle_cost_period_allocations, vehicle_finance_links, finance_personnel_links, finance_vehicle_allocations"))
+    # New audit tables reference bank ledger entries and are outside the schema
+    # that this historical migration test reconstructs.
+    await db.execute(text("DROP TABLE aerial_receipt_refunds, aerial_receipt_matches, salary_payment_claims"))
     await db.execute(text("DROP TABLE bank_ledger_entries"))
     await db.execute(text("DROP TABLE company_accounts"))
     operator, reader, finance = uuid4(), uuid4(), uuid4()

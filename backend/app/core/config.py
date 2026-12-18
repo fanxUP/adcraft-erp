@@ -2,6 +2,7 @@ from pydantic_settings import BaseSettings, SettingsConfigDict
 
 
 class Settings(BaseSettings):
+    AERIAL_COST_LINK_ENABLED: bool = True
     APP_NAME: str = "AdCraft ERP"
     COMPANY_NAME: str = ""
     COMPANY_PHONE: str = ""

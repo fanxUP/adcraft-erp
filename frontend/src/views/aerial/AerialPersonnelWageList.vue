@@ -21,6 +21,11 @@
       <el-table-column prop="wage_type" label="工资类型" width="100">
         <template #default="{ row }">{{ wageTypeLabel(row.wage_type) }}</template>
       </el-table-column>
+      <el-table-column label="人员关系" width="120">
+        <template #default="{ row }">
+          <el-tag :type="row.is_internal_personnel ? 'success' : 'info'" size="small">{{ row.is_internal_personnel ? '人事员工' : '外聘/独立' }}</el-tag>
+        </template>
+      </el-table-column>
       <el-table-column prop="base_wage" label="基础工资" width="120" align="right"><template #default="{ row }">{{ formatMoney(row.base_wage) }}</template></el-table-column>
       <el-table-column prop="trip_wage" label="趟次工资" width="120" align="right"><template #default="{ row }">{{ formatMoney(row.trip_wage) }}</template></el-table-column>
       <el-table-column prop="allowance_amount" label="补贴" width="100" align="right"><template #default="{ row }">{{ formatMoney(row.allowance_amount) }}</template></el-table-column>
@@ -33,7 +38,9 @@
       </el-table-column>
       <el-table-column label="操作" width="200" fixed="right">
         <template #default="{ row }">
-          <el-button link type="success" size="small" @click="handlePay(row)" v-if="row.payment_status !== 'paid'">标记已发</el-button>
+          <el-button link type="success" size="small" @click="handlePay(row)" v-if="!row.is_internal_personnel && row.payment_status !== 'paid'">标记已发</el-button>
+          <router-link v-if="row.is_internal_personnel && canReadSalary" to="/salaries">在人事工资表处理</router-link>
+          <span v-else-if="row.is_internal_personnel">由人事工资表发放</span>
         </template>
       </el-table-column>
       </el-table>
@@ -58,8 +65,11 @@ import {
 import { getErrorMessage } from '@/utils/error'
 import { AppPage, DataTableShell, PageHeader, PageToolbar, StatePanel } from '@/components/ui'
 import { formatMoney } from '@/utils/format'
+import { useAuthStore } from '@/stores/auth'
 
 const loading = ref(false)
+const auth = useAuthStore()
+const canReadSalary = computed(() => auth.can('salary:read'))
 const list = ref<AerialPersonnelWage[]>([])
 const total = ref(0)
 const page = ref(1)

@@ -68,8 +68,8 @@
           <span v-else>-</span>
         </template>
       </el-table-column>
-      <el-table-column label="操作" width="200" fixed="right">
-        <template #default="{ row }">
+      <el-table-column label="操作" width="290" fixed="right">
+        <template #default="{ row }"><FinanceHistory :id="row.id" :label="row.plate_number" /><VehicleAssignments field="vehicle_id" :id="row.id" :label="row.plate_number" />
           <el-button text type="primary" @click="handleEdit(row)">编辑</el-button>
           <el-button v-if="row.status === 'available'" text type="warning" @click="handleDisable(row)">停用</el-button>
           <el-button v-if="row.status === 'disabled'" text type="success" @click="handleEnable(row)">启用</el-button>
@@ -206,6 +206,8 @@
 </template>
 
 <script setup lang="ts">
+import FinanceHistory from "@/components/payments/FinanceHistory.vue"
+import VehicleAssignments from "@/components/VehicleAssignments.vue"
 import { formatDate } from '@/utils/datetime'
 import { ref, reactive, computed, onMounted } from 'vue'
 import { ElMessage, ElMessageBox } from 'element-plus'

@@ -21,7 +21,15 @@
 
       <!-- 待收款 -->
       <el-tab-pane label="待收款" name="receivables">
-          <el-table :data="receivables.items || []" stripe v-loading="loading">
+        <el-form inline @submit.prevent="searchReceivables">
+          <el-form-item label="作业日期">
+            <el-date-picker v-model="range" type="daterange" value-format="YYYY-MM-DD" />
+          </el-form-item>
+          <el-form-item label="客户"><el-input v-model="customer" clearable /></el-form-item>
+          <el-button type="primary" native-type="submit">查询</el-button>
+          <el-button @click="customer = ''; range = []; searchReceivables()">重置</el-button>
+        </el-form>
+        <el-table :data="receivables.items || []" stripe v-loading="loading">
           <el-table-column prop="work_date" label="日期" width="100" />
           <el-table-column prop="customer_name" label="客户" width="120" />
           <el-table-column prop="work_location" label="地点" width="140" />
@@ -29,7 +37,38 @@
           <el-table-column prop="received_amount" label="实收" width="90" align="right"><template #default="{ row }">{{ formatMoney(row.received_amount) }}</template></el-table-column>
           <el-table-column prop="unpaid_amount" label="未收" width="90" align="right"><template #default="{ row }"><span style="color: var(--el-color-danger)">{{ formatMoney(row.unpaid_amount) }}</span></template></el-table-column>
         </el-table>
-        <div style="margin-top: 12px; font-weight: 600">待收总额：{{ formatMoney(receivables.total_unpaid) }}</div>
+        <div style="margin-top: 12px; font-weight: 600">筛选范围待收总额：{{ formatMoney(receivables.total_unpaid) }}</div>
+        <el-pagination v-model:current-page="page" v-model:page-size="size" :total="receivables.total"
+          :page-sizes="[20, 50, 100]" layout="total, sizes, prev, pager, next"
+          @current-change="loadReceivables" @size-change="page = 1; loadReceivables()" />
+      </el-tab-pane>
+
+      <el-tab-pane v-if="auth.can('aerial:finance')" label="利润核查" name="check">
+        <el-button :loading="checking" @click="checkProfits">预览全部作业差异</el-button>
+        <p>只读核查，保留原始记录。明细不符时请先核对直接录入金额。</p>
+        <template v-if="preview">
+          <p>利润差异 {{ preview.items.length }} 条，预计利润差额 {{ formatMoney(preview.estimated_delta) }}。
+            按公式计算，预计利润合计 {{ formatMoney(preview.estimated_after) }}，毛利合计 {{ formatMoney(preview.gross_after) }}。</p>
+          <el-table :data="preview.items" max-height="420" empty-text="利润一致">
+            <el-table-column prop="ledger_no" label="作业单" min-width="170" />
+            <el-table-column prop="before.estimated_profit" label="原预计利润" />
+            <el-table-column prop="after.estimated_profit" label="公式预计利润" />
+            <el-table-column prop="before.gross_profit" label="原毛利" />
+            <el-table-column prop="after.gross_profit" label="公式毛利" />
+          </el-table>
+          <p>明细待核对 {{ preview.conflicts.length }} 条</p>
+          <el-table v-if="preview.conflicts.length" :data="preview.conflicts" max-height="320">
+            <el-table-column prop="ledger_no" label="作业单" width="190" />
+            <el-table-column label="金额差异">
+              <template #default="{ row }">
+                <div v-for="d in row.detail_differences" :key="d.field">
+                  {{ d.label }}登记 {{ formatMoney(d.stored) }}，明细 {{ d.count }} 条合计 {{ formatMoney(d.detail) }}
+                </div>
+              </template>
+            </el-table-column>
+          </el-table>
+          <p style="overflow-wrap:anywhere">公式 {{ preview.formula_version }} · 快照 SHA-256 {{ preview.snapshot_sha256 }}</p>
+        </template>
       </el-tab-pane>
 
       <!-- 待报销 -->
@@ -51,7 +90,9 @@
         </el-form>
         <el-table :data="costData" stripe v-loading="loading">
           <el-table-column prop="cost_type" label="费用类型" width="150"><template #default="{ row }">{{ costTypeLabel(row.cost_type) }}</template></el-table-column>
-          <el-table-column prop="total" label="金额" width="120" align="right"><template #default="{ row }">{{ formatMoney(row.total) }}</template></el-table-column>
+          <el-table-column prop="pending" label="待审核" width="120" align="right" />
+          <el-table-column prop="independent" label="其中独立费用" width="140" align="right" />
+          <el-table-column prop="total" label="已确认合计" width="120" align="right"><template #default="{ row }">{{ formatMoney(row.total) }}</template></el-table-column>
         </el-table>
       </el-tab-pane>
 
@@ -69,16 +110,23 @@
           <el-table-column prop="wages" label="工资" width="100" align="right"><template #default="{ row }">{{ formatMoney(row.wages) }}</template></el-table-column>
         </el-table>
       </el-tab-pane>
+
+      <el-tab-pane v-if="auth.can('finance:view_cost')" label="经营分析" name="performance">
+        <FinancePerformancePanel object-type="aerial" />
+      </el-tab-pane>
     </el-tabs>
   </AppPage>
 </template>
 
 <script setup lang="ts">
 import { ref, computed, onMounted } from 'vue'
+import { useAuthStore } from '@/stores/auth'
 import { ElMessage } from 'element-plus'
 import {
+  previewAerialProfits, type ProfitPreview,
   getAerialReportMonthly, getAerialReportReceivables, getAerialReportReimbursements,
   getAerialReportCosts, getAerialReportPersonnelSummary,
+  type AerialQueryParams,
   type AerialCostReportItem,
   type AerialPersonnelSummaryItem,
   type AerialReceivablesReport,
@@ -86,6 +134,7 @@ import {
   type AerialSummary,
 } from '@/api/aerial'
 import { getErrorMessage } from '@/utils/error'
+import FinancePerformancePanel from '@/components/finance/FinancePerformancePanel.vue'
 import { AppPage, PageHeader } from '@/components/ui'
 import { formatMoney } from '@/utils/format'
 
@@ -116,6 +165,7 @@ const monthlyCards = computed(() => {
     { label: '报 销', value: formatMoney(d?.reimbursements) },
     { label: '车辆费用', value: formatMoney(d?.vehicle_costs) },
     { label: '毛利润', value: formatMoney(d?.gross_profit), color: (d?.gross_profit || 0) >= 0 ? 'var(--el-color-success)' : 'var(--el-color-danger)' },
+    { label: '预计利润', value: formatMoney(d?.estimated_profit || 0) },
     { label: '平均趟收入', value: formatMoney(d?.avg_trip_revenue) },
     { label: '平均趟利润', value: formatMoney(d?.avg_trip_profit) },
   ]
@@ -128,10 +178,41 @@ async function loadMonthly() {
   catch (error: unknown) { ElMessage.error(getErrorMessage(error)) } finally { loading.value = false }
 }
 
+const auth = useAuthStore()
+const checking = ref(false)
+const preview = ref<ProfitPreview>()
+async function checkProfits() {
+  checking.value = true
+  preview.value = undefined
+  try { preview.value = await previewAerialProfits() }
+  catch (error) { ElMessage.error(getErrorMessage(error)) }
+  finally { checking.value = false }
+}
+
+const page = ref(1)
+const size = ref(20)
+const range = ref<string[]>([])
+const customer = ref('')
+let applied: AerialQueryParams = {}
+let requestId = 0
+function searchReceivables() {
+  page.value = 1
+  applied = { date_from: range.value?.[0], date_to: range.value?.[1], customer_name: customer.value.trim() }
+  loadReceivables()
+}
+
 async function loadReceivables() {
+  const id = ++requestId
   loading.value = true
-  try { receivables.value = await getAerialReportReceivables({ page_size: 100 }) }
-  catch (error: unknown) { ElMessage.error(getErrorMessage(error)) } finally { loading.value = false }
+  try {
+    const result = await getAerialReportReceivables({ ...applied, page: page.value, page_size: size.value })
+    if (id === requestId) receivables.value = result
+  } catch (error) {
+    if (id === requestId) {
+      receivables.value = { items: [], total: 0, total_unpaid: 0 }
+      ElMessage.error(getErrorMessage(error))
+    }
+  } finally { if (id === requestId) loading.value = false }
 }
 
 async function loadReimbursements() {

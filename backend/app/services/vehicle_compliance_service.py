@@ -24,11 +24,15 @@ class VehicleComplianceService(VehicleServiceBase):
     async def list_certificates(self, page=1, page_size=20, vehicle_id=None, certificate_type=None, status=None):
         skip = (page - 1) * page_size
         records, total = await self.repo.list_certificates(skip, page_size, vehicle_id, certificate_type, status)
-        return [self._certificate_to_dict(r) for r in records], total
+        from app.services.vehicle_links import annotate
+        return await annotate(self.db, "certificate", [self._certificate_to_dict(r) for r in records]), total
 
     async def get_certificate(self, cert_id: UUID) -> dict | None:
         r = await self.repo.get_certificate_by_id(cert_id)
-        return self._certificate_to_dict(r) if r else None
+        if not r:
+            return None
+        from app.services.vehicle_links import annotate
+        return (await annotate(self.db, "certificate", [self._certificate_to_dict(r)]))[0]
 
     async def list_expiring_certificates(self, days=30, vehicle_id=None) -> list[dict]:
         records = await self.repo.list_expiring_certificates(days, vehicle_id)
@@ -67,9 +71,12 @@ class VehicleComplianceService(VehicleServiceBase):
             action=ACTION_CREATE, ip_address=self.ip_address,
             after_data=self._certificate_to_dict(r),
         )
-        return self._certificate_to_dict(r)
+        from app.services.vehicle_links import annotate
+        return (await annotate(self.db, "certificate", [self._certificate_to_dict(r)]))[0]
 
     async def update_certificate(self, cert_id: UUID, data: dict) -> dict:
+        from app.services.vehicle_links import guard
+        await guard(self.db, "certificate", cert_id)
         from datetime import datetime
         r = await self.repo.get_certificate_by_id(cert_id)
         if not r:
@@ -90,9 +97,12 @@ class VehicleComplianceService(VehicleServiceBase):
             action=ACTION_UPDATE, ip_address=self.ip_address,
             before_data=before, after_data=self._certificate_to_dict(r),
         )
-        return self._certificate_to_dict(r)
+        from app.services.vehicle_links import annotate
+        return (await annotate(self.db, "certificate", [self._certificate_to_dict(r)]))[0]
 
     async def delete_certificate(self, cert_id: UUID) -> None:
+        from app.services.vehicle_links import guard
+        await guard(self.db, "certificate", cert_id)
         r = await self.repo.get_certificate_by_id(cert_id)
         if not r:
             raise ValueError("证件记录不存在")
@@ -132,11 +142,15 @@ class VehicleComplianceService(VehicleServiceBase):
     async def list_incidents(self, page=1, page_size=20, vehicle_id=None, incident_type=None, status=None, driver_id=None):
         skip = (page - 1) * page_size
         records, total = await self.repo.list_incidents(skip, page_size, vehicle_id, incident_type, status, driver_id)
-        return [self._incident_to_dict(r) for r in records], total
+        from app.services.vehicle_links import annotate
+        return await annotate(self.db, "incident", [self._incident_to_dict(r) for r in records]), total
 
     async def get_incident(self, incident_id: UUID) -> dict | None:
         r = await self.repo.get_incident_by_id(incident_id)
-        return self._incident_to_dict(r) if r else None
+        if not r:
+            return None
+        from app.services.vehicle_links import annotate
+        return (await annotate(self.db, "incident", [self._incident_to_dict(r)]))[0]
 
     async def create_incident(self, data: dict) -> dict:
         from datetime import datetime
@@ -156,9 +170,12 @@ class VehicleComplianceService(VehicleServiceBase):
             action=ACTION_CREATE, ip_address=self.ip_address,
             after_data=self._incident_to_dict(r),
         )
-        return self._incident_to_dict(r)
+        from app.services.vehicle_links import annotate
+        return (await annotate(self.db, "incident", [self._incident_to_dict(r)]))[0]
 
     async def update_incident(self, incident_id: UUID, data: dict) -> dict:
+        from app.services.vehicle_links import guard
+        await guard(self.db, "incident", incident_id)
         from datetime import datetime
         r = await self.repo.get_incident_by_id(incident_id)
         if not r:
@@ -179,9 +196,12 @@ class VehicleComplianceService(VehicleServiceBase):
             action=ACTION_UPDATE, ip_address=self.ip_address,
             before_data=before, after_data=self._incident_to_dict(r),
         )
-        return self._incident_to_dict(r)
+        from app.services.vehicle_links import annotate
+        return (await annotate(self.db, "incident", [self._incident_to_dict(r)]))[0]
 
     async def resolve_incident(self, incident_id: UUID, resolution: str, status: str = "resolved") -> dict:
+        from app.services.vehicle_links import guard
+        await guard(self.db, "incident", incident_id)
         r = await self.repo.get_incident_by_id(incident_id)
         if not r:
             raise ValueError("异常记录不存在")
@@ -199,9 +219,12 @@ class VehicleComplianceService(VehicleServiceBase):
             action=ACTION_STATUS_CHANGE, ip_address=self.ip_address,
             before_data=before, after_data=self._incident_to_dict(r),
         )
-        return self._incident_to_dict(r)
+        from app.services.vehicle_links import annotate
+        return (await annotate(self.db, "incident", [self._incident_to_dict(r)]))[0]
 
     async def delete_incident(self, incident_id: UUID) -> None:
+        from app.services.vehicle_links import guard
+        await guard(self.db, "incident", incident_id)
         r = await self.repo.get_incident_by_id(incident_id)
         if not r:
             raise ValueError("异常记录不存在")

@@ -37,3 +37,7 @@ class AttendanceRecordResponse(BaseModel):
     check_out_time: Optional[datetime] = None; check_in_status: str; check_out_status: str
     source: str; remark: Optional[str] = None; overtime_hours: Optional[float] = None; created_at: Optional[datetime] = None
     updated_at: Optional[datetime] = None; model_config = {"from_attributes": True}
+
+
+class AttendanceBusinessDecision(BaseModel):
+    reason: Optional[str] = Field(None, max_length=1000)

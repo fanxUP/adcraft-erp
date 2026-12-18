@@ -9,7 +9,7 @@ from datetime import date, datetime
 from typing import Optional
 
 from sqlalchemy import (
-    Boolean, Date, DateTime, Integer, Numeric, String, Text, ForeignKey, Index, func, text,
+    Boolean, CheckConstraint, Date, DateTime, Integer, Numeric, String, Text, ForeignKey, Index, UniqueConstraint, func, text,
 )
 from sqlalchemy.dialects.postgresql import UUID, JSONB
 from sqlalchemy.orm import Mapped, mapped_column, relationship
@@ -43,6 +43,9 @@ class AerialVehicle(Base, TimestampMixin, SoftDeleteMixin):
 
 class AerialPersonnel(Base, TimestampMixin, SoftDeleteMixin):
     __tablename__ = "aerial_personnel"
+    employee_id: Mapped[uuid.UUID | None] = mapped_column(ForeignKey("employees.id"))
+    __table_args__ = (Index("uq_aerial_personnel_staff", "employee_id", unique=True, postgresql_where=text("deleted_at IS NULL")),)
+
 
     id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), primary_key=True, default=uuid.uuid4)
     name: Mapped[str] = mapped_column(String(64), nullable=False, comment="人员姓名")
@@ -146,6 +149,37 @@ class AerialDailyLedger(Base, TimestampMixin):
     safety_checks: Mapped[list["AerialSafetyCheck"]] = relationship("AerialSafetyCheck", back_populates="ledger", lazy="selectin")
     attachments: Mapped[list["AerialLedgerAttachment"]] = relationship("AerialLedgerAttachment", back_populates="ledger", lazy="selectin")
     settlements: Mapped[list["AerialLedgerSettlement"]] = relationship("AerialLedgerSettlement", back_populates="ledger", lazy="selectin")
+    participants: Mapped[list["AerialLedgerParticipant"]] = relationship("AerialLedgerParticipant", back_populates="ledger", lazy="selectin")
+
+
+class AerialLedgerParticipant(Base, TimestampMixin):
+    """Normalized work participants; keep the legacy operator/text fields intact."""
+
+    __tablename__ = "aerial_ledger_participants"
+    __table_args__ = (
+        CheckConstraint("role IN ('operator', 'driver', 'assistant', 'technician')", name="ck_aerial_ledger_participant_role"),
+        CheckConstraint("work_end_time IS NULL OR work_start_time IS NULL OR work_end_time >= work_start_time", name="ck_aerial_ledger_participant_time"),
+        Index(
+            "uq_aerial_ledger_participant_active_role",
+            "ledger_id", "personnel_id", "role", unique=True,
+            postgresql_where=text("is_active = true"),
+        ),
+        Index("ix_aerial_ledger_participants_personnel", "personnel_id", "ledger_id"),
+    )
+
+    id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), primary_key=True, default=uuid.uuid4)
+    ledger_id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), ForeignKey("aerial_daily_ledgers.id", ondelete="RESTRICT"), nullable=False)
+    personnel_id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), ForeignKey("aerial_personnel.id", ondelete="RESTRICT"), nullable=False)
+    role: Mapped[str] = mapped_column(String(16), nullable=False, default="assistant")
+    work_start_time: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
+    work_end_time: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
+    allowance_basis: Mapped[dict | None] = mapped_column(JSONB, nullable=True)
+    is_active: Mapped[bool] = mapped_column(Boolean, nullable=False, default=True, server_default=text("true"))
+    created_by: Mapped[uuid.UUID | None] = mapped_column(UUID(as_uuid=True), ForeignKey("users.id", ondelete="SET NULL"), nullable=True)
+    updated_by: Mapped[uuid.UUID | None] = mapped_column(UUID(as_uuid=True), ForeignKey("users.id", ondelete="SET NULL"), nullable=True)
+
+    ledger: Mapped["AerialDailyLedger"] = relationship("AerialDailyLedger", back_populates="participants", lazy="selectin")
+    personnel: Mapped["AerialPersonnel"] = relationship("AerialPersonnel", foreign_keys=[personnel_id], lazy="selectin")
 
 
 # ── 人员垫付/报销 ────────────────────────────────────────────────────────────
@@ -312,9 +346,94 @@ class AerialLedgerSettlement(Base, TimestampMixin):
     payee_id: Mapped[uuid.UUID | None] = mapped_column(UUID(as_uuid=True), ForeignKey("aerial_personnel.id"), nullable=True, comment="收款人")
     remark: Mapped[str | None] = mapped_column(Text, nullable=True, comment="备注")
     created_by: Mapped[uuid.UUID | None] = mapped_column(UUID(as_uuid=True), nullable=True, comment="登记人")
+    is_voided: Mapped[bool] = mapped_column(Boolean, default=False, server_default=text("false"), nullable=False)
+    reversed_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
+    reversed_by: Mapped[uuid.UUID | None] = mapped_column(UUID(as_uuid=True), ForeignKey("users.id", ondelete="SET NULL"), nullable=True)
+    reversal_reason: Mapped[str | None] = mapped_column(Text, nullable=True)
 
     ledger: Mapped["AerialDailyLedger"] = relationship("AerialDailyLedger", back_populates="settlements", lazy="selectin")
     payee: Mapped["AerialPersonnel | None"] = relationship("AerialPersonnel", foreign_keys=[payee_id], lazy="selectin")
+    receipt_matches: Mapped[list["AerialReceiptMatch"]] = relationship("AerialReceiptMatch", back_populates="settlement", lazy="selectin")
+
+
+class AerialReceiptMatch(Base, TimestampMixin):
+    """Connect cash already recorded in the bank ledger to aerial receipts."""
+
+    __tablename__ = "aerial_receipt_matches"
+    __table_args__ = (
+        UniqueConstraint("request_id", "ledger_id", name="uq_aerial_receipt_match_request_ledger"),
+        CheckConstraint("amount > 0", name="ck_aerial_receipt_match_amount_positive"),
+        CheckConstraint("mode IN ('created_settlement', 'linked_settlement')", name="ck_aerial_receipt_match_mode"),
+        CheckConstraint("status IN ('active', 'reversed')", name="ck_aerial_receipt_match_status"),
+        CheckConstraint(
+            "status <> 'reversed' OR coalesce(length(trim(reversal_reason)), 0) > 0",
+            name="ck_aerial_receipt_match_reversal_reason",
+        ),
+        Index("ix_aerial_receipt_match_bank_active", "bank_entry_id", "status"),
+        Index("ix_aerial_receipt_match_settlement_active", "settlement_id", "status"),
+        Index("ix_aerial_receipt_match_ledger_active", "ledger_id", "status"),
+    )
+
+    id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), primary_key=True, default=uuid.uuid4)
+    request_id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), nullable=False)
+    bank_entry_id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), ForeignKey("bank_ledger_entries.id", ondelete="RESTRICT"), nullable=False)
+    ledger_id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), ForeignKey("aerial_daily_ledgers.id", ondelete="RESTRICT"), nullable=False)
+    settlement_id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), ForeignKey("aerial_ledger_settlements.id", ondelete="RESTRICT"), nullable=False)
+    amount: Mapped[Decimal] = mapped_column(Numeric(12, 2), nullable=False)
+    mode: Mapped[str] = mapped_column(String(24), nullable=False)
+    status: Mapped[str] = mapped_column(String(16), nullable=False, default="active", server_default="active")
+    source_snapshot: Mapped[dict] = mapped_column(JSONB, nullable=False)
+    reason: Mapped[str] = mapped_column(Text, nullable=False)
+    created_by: Mapped[uuid.UUID | None] = mapped_column(UUID(as_uuid=True), ForeignKey("users.id", ondelete="SET NULL"), nullable=True)
+    reversed_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
+    reversed_by: Mapped[uuid.UUID | None] = mapped_column(UUID(as_uuid=True), ForeignKey("users.id", ondelete="SET NULL"), nullable=True)
+    reversal_reason: Mapped[str | None] = mapped_column(Text, nullable=True)
+
+    settlement: Mapped[AerialLedgerSettlement] = relationship("AerialLedgerSettlement", back_populates="receipt_matches", lazy="selectin")
+    ledger: Mapped[AerialDailyLedger] = relationship("AerialDailyLedger", lazy="selectin")
+    refunds: Mapped[list["AerialReceiptRefund"]] = relationship(
+        "AerialReceiptRefund", back_populates="receipt_match", lazy="selectin"
+    )
+
+
+class AerialReceiptRefund(Base, TimestampMixin):
+    """A real bank outflow that partially refunds a previously matched receipt."""
+
+    __tablename__ = "aerial_receipt_refunds"
+    __table_args__ = (
+        CheckConstraint("amount > 0", name="ck_aerial_receipt_refund_amount_positive"),
+        CheckConstraint("status IN ('active')", name="ck_aerial_receipt_refund_status"),
+        CheckConstraint("length(trim(reason)) > 0", name="ck_aerial_receipt_refund_reason"),
+        UniqueConstraint("request_id", name="uq_aerial_receipt_refund_request"),
+        Index("ix_aerial_receipt_refund_match_status", "receipt_match_id", "status"),
+        Index("ix_aerial_receipt_refund_bank_status", "refund_entry_id", "status"),
+    )
+
+    id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), primary_key=True, default=uuid.uuid4)
+    request_id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), nullable=False)
+    refund_entry_id: Mapped[uuid.UUID] = mapped_column(
+        UUID(as_uuid=True), ForeignKey("bank_ledger_entries.id", ondelete="RESTRICT"), nullable=False
+    )
+    receipt_match_id: Mapped[uuid.UUID] = mapped_column(
+        UUID(as_uuid=True), ForeignKey("aerial_receipt_matches.id", ondelete="RESTRICT"), nullable=False
+    )
+    settlement_id: Mapped[uuid.UUID] = mapped_column(
+        UUID(as_uuid=True), ForeignKey("aerial_ledger_settlements.id", ondelete="RESTRICT"), nullable=False
+    )
+    ledger_id: Mapped[uuid.UUID] = mapped_column(
+        UUID(as_uuid=True), ForeignKey("aerial_daily_ledgers.id", ondelete="RESTRICT"), nullable=False
+    )
+    amount: Mapped[Decimal] = mapped_column(Numeric(12, 2), nullable=False)
+    status: Mapped[str] = mapped_column(String(16), nullable=False, default="active", server_default="active")
+    source_snapshot: Mapped[dict] = mapped_column(JSONB, nullable=False)
+    reason: Mapped[str] = mapped_column(Text, nullable=False)
+    created_by: Mapped[uuid.UUID | None] = mapped_column(
+        UUID(as_uuid=True), ForeignKey("users.id", ondelete="SET NULL"), nullable=True
+    )
+
+    receipt_match: Mapped[AerialReceiptMatch] = relationship(
+        "AerialReceiptMatch", back_populates="refunds", lazy="selectin"
+    )
 
 
 # ── Agent 草稿 ──────────────────────────────────────────────────────────────

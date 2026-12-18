@@ -23,8 +23,8 @@
       <el-table-column prop="position" label="职位" width="120" />
       <el-table-column prop="hire_date" label="入职日期" width="120" />
       <el-table-column label="状态" width="100"><template #default="{row}"><el-tag :type="statusColor(row.employment_status)" size="small">{{ statusLabel(row.employment_status) }}</el-tag></template></el-table-column>
-      <el-table-column label="操作" width="200" fixed="right">
-        <template #default="{row}"><el-button text type="primary" size="small" @click="openEdit(row)">{{ auth.can('employee:manage') ? '查看 / 编辑' : '查看' }}</el-button><el-button v-if="auth.can('employee:manage')" text type="danger" size="small" @click="handleDelete(row)">删除</el-button></template>
+      <el-table-column label="操作" width="370" fixed="right">
+        <template #default="{row}"><FinanceHistory :id="row.id" employee :label="row.name" /><VehicleAssignments field="employee_id" :id="row.id" :label="row.name" /><el-button v-if="auth.can('salary:read')" text type="success" size="small" @click="openActivity(row)">业务活动</el-button><el-button text type="primary" size="small" @click="openEdit(row)">{{ auth.can('employee:manage') ? '查看 / 编辑' : '查看' }}</el-button><el-button v-if="auth.can('employee:manage')" text type="danger" size="small" @click="handleDelete(row)">删除</el-button></template>
       </el-table-column>
       </el-table>
       <template #footer><el-pagination v-if="total > 0" v-model:current-page="page" v-model:page-size="pageSize" :page-sizes="[10,20,50]" :total="total" layout="total,sizes,prev,pager,next" @change="fetchData" /></template>
@@ -124,9 +124,15 @@
       </template>
       <template #footer><el-button @click="showDialog=false">取消</el-button><el-button v-if="auth.can('employee:manage')" @click="handleSave" :loading="saving" type="primary">保存</el-button></template>
     </el-dialog>
+    <el-dialog v-model="activityDialog" :title="`${activityEmployee?.name || '员工'} · 业务活动`" width="min(1100px, 96vw)">
+      <PersonnelActivityPanel v-if="activityEmployee" :employee-id="activityEmployee.id" compact />
+    </el-dialog>
   </AppPage>
 </template>
 <script setup lang="ts">
+import FinanceHistory from "@/components/payments/FinanceHistory.vue"
+import PersonnelActivityPanel from '@/components/finance/PersonnelActivityPanel.vue'
+import VehicleAssignments from "@/components/VehicleAssignments.vue"
 import { passwordError } from '@/utils/password'
 import { useDepartments } from '@/composables/useDepartments'
 import { useAuthStore } from '@/stores/auth'
@@ -146,6 +152,7 @@ import { AppPage, DataTableShell, PageHeader, PageToolbar, StatePanel } from '@/
 const { departmentOptions: DEPTS } = useDepartments()
 const list=ref<EmployeeResponse[]>([]); const loading=ref(false); const loadError=ref(false); const page=ref(1); const pageSize=ref(20); const total=ref(0); const keyword=ref(""); const filterDept=ref(""); const filterStatus=ref("")
 const showDialog=ref(false); const isEditing=ref(false); const saving=ref(false); const editId=ref("")
+const activityDialog=ref(false); const activityEmployee=ref<{id:string;name:string}|null>(null)
 const attachments=ref<AttachmentResponse[]>([]); const attCategory=ref("other")
 const roleOptions=ref<RoleItem[]>([])
 const initForm={name:"",phone:"",gender:"",ethnicity:"",birth_date:null,department:"",position:"",employment_type:"",education:"",id_card:"",license_no:"",license_type:"",license_expire_date:null,id_card_front_url:"",id_card_back_url:"",hire_date:null,resignation_date:null,employment_status:"active",emergency_contact:"",emergency_phone:"",skills:[],bank_name:"",bank_account:"",address:"",remark:"",role_ids:[],initial_password:""}
@@ -173,6 +180,7 @@ async function fetchData(){loading.value=true;loadError.value=false;try{const r=
 async function loadAttachments(){if(!auth.can('employee:private'))return;attachments.value=(await getEmployeeAttachments(editId.value))||[]}
 function openCreate(){isEditing.value=false;editId.value="";attachments.value=[];form.value={...initForm};showDialog.value=true}
 function openEdit(r:EmployeeResponse){isEditing.value=true;editId.value=r.id;form.value={...r,skills:r.skills||[]};showDialog.value=true;loadAttachments()}
+function openActivity(r:EmployeeResponse){activityEmployee.value={id:r.id,name:r.name};activityDialog.value=true}
 async function loadRoles(){if(!auth.can('system:super_admin'))return;try{roleOptions.value=await getRoles()}catch{roleOptions.value=[]}}
 async function handleSave(){saving.value=true;try{const payload=getEmployeePayload();if(isEditing.value){if(form.value.employment_status==='resigned' && list.value.find(e=>e.id===editId.value)?.employment_status!=='resigned')await confirmHandover(editId.value);await updateEmployee(editId.value,payload);ElMessage.success("已更新");showDialog.value=false;await fetchData()}else{const r=await createEmployee(payload);const initialPassword=r.initial_password;isEditing.value=true;editId.value=r.id;form.value={...r,skills:r.skills||[],initial_password:""};ElMessage.success("员工已创建，登录账号已自动生成");if(initialPassword){await ElMessageBox.alert(`工号：${r.employee_no}\n一次性初始密码：${initialPassword}\n请立即记录并交给员工，关闭后将不再显示。`,"账号已自动创建",{confirmButtonText:"我已记录",closeOnClickModal:false})}await loadAttachments()}}finally{saving.value=false}}
 async function confirmHandover(id: string) {

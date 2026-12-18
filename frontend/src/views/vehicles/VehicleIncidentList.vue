@@ -1,7 +1,8 @@
 <template>
   <AppPage>
     <template #header><PageHeader title="违章事故" description="集中处理车辆异常、责任归属和后续处置状态。">
-      <template #actions><el-button @click="showAddDialog" type="primary"><el-icon><Plus /></el-icon> 新增异常</el-button></template>
+      <template #actions>
+      <VehicleMatches @changed="loadData" /><el-button v-if="authStore.can('vehicle:create')" @click="showAddDialog" type="primary"><el-icon><Plus /></el-icon> 新增异常</el-button></template>
     </PageHeader></template>
 
     <!-- 待处理提醒 -->
@@ -83,7 +84,10 @@
           {{ row.fine_amount > 0 ? formatMoney(row.fine_amount) : '-' }}
         </template>
       </el-table-column>
-      <el-table-column prop="repair_amount" label="维修费" width="120" align="right">
+      <el-table-column prop="matched_amount" label="已匹配" width="100" />
+          <el-table-column prop="matchable_balance" label="可匹配" width="100" />
+          <el-table-column prop="allocated_amount" label="已分摊" width="100" />
+          <el-table-column prop="repair_amount" label="维修费" width="120" align="right">
         <template #default="{ row }">
           {{ row.repair_amount > 0 ? formatMoney(row.repair_amount) : '-' }}
         </template>
@@ -278,6 +282,7 @@
 </template>
 
 <script setup lang="ts">
+import VehicleMatches from '@/components/payments/VehicleMatches.vue'
 import { formatDate } from '@/utils/datetime'
 import { computed, ref, onMounted } from 'vue'
 import { Plus } from '@element-plus/icons-vue'
@@ -295,12 +300,12 @@ import {
   type VehicleResponse,
   type VehicleDriverResponse,
 } from '@/api/vehicles'
-import { getUsers } from '@/api/users'
+import { getResponsibleOptions } from '@/api/vehicles'
 import { AppPage, DataTableShell, PageHeader, PageToolbar, StatePanel } from '@/components/ui'
 import { formatMoney } from '@/utils/format'
 
 const authStore = useAuthStore()
-const canManage = computed(() => authStore.hasAnyRole(['admin', 'finance', 'production']))
+const canManage = computed(() => authStore.can('vehicle:update'))
 
 const loading = ref(false)
 const incidents = ref<IncidentResponse[]>([])
@@ -456,13 +461,7 @@ async function loadDrivers() {
 
 async function loadUsers() {
   try {
-    const res = await getUsers({ page: 1, page_size: 100 })
-    if (res) {
-      userOptions.value = (res.items || []).map(user => ({
-        id: user.id,
-        real_name: user.real_name || user.username,
-      }))
-    }
+    userOptions.value = await getResponsibleOptions()
   } catch {
     // ignore
   }
@@ -599,7 +598,7 @@ onMounted(() => {
   loadData()
   loadVehicles()
   loadDrivers()
-  loadUsers()
+  if (canManage.value || authStore.can('vehicle:create')) loadUsers()
 })
 </script>
 

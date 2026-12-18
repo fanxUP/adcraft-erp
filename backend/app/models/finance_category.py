@@ -10,6 +10,8 @@ from app.models.base import Base, TimestampMixin
 
 class FinanceCategory(Base, TimestampMixin):
     __tablename__ = "finance_categories"
+    vehicle_scope: Mapped[str] = mapped_column(String(10), server_default="none")
+    vehicle_required: Mapped[bool] = mapped_column(server_default="false")
     __table_args__ = (
         UniqueConstraint("name", name="uq_finance_categories_name"),
         UniqueConstraint("code", name="uq_finance_categories_code"),

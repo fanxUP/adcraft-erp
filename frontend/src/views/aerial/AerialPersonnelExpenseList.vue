@@ -1,5 +1,6 @@
 <template>
   <AppPage>
+      <VehicleMatches @changed="fetchData" />
     <template #header><PageHeader title="人员垫付 / 报销" description="统一查看高空作业人员费用垫付与报销状态。" /></template>
     <PageToolbar aria-label="人员垫付筛选">
       <el-date-picker v-model="filters.dateRange" type="daterange" range-separator="至" start-placeholder="开始日期" end-placeholder="结束日期" value-format="YYYY-MM-DD" style="width: 260px" />
@@ -15,6 +16,8 @@
 
     <DataTableShell :state="tableState" aria-label="人员垫付列表">
       <el-table :data="list" stripe>
+      <el-table-column prop="ledger_no" label="作业单" min-width="170" />
+      <el-table-column prop="plate_number" label="车辆" width="120" />
       <el-table-column prop="expense_date" label="日期" width="120" />
       <el-table-column prop="name" label="人员" width="100" />
       <el-table-column prop="expense_type" label="费用类型" width="100">
@@ -31,9 +34,21 @@
           </el-tag>
         </template>
       </el-table-column>
+      <el-table-column prop="matched_amount" label="已匹配" width="100" />
+          <el-table-column prop="matchable_balance" label="可匹配" width="100" />
+          <el-table-column label="审核" width="170">
+        <template #default="{ row }">
+          <span v-if="row.review_status !== 'pending'">{{ row.review_status === 'approved' ? '已通过' : '已拒绝' }}</span>
+          <template v-else-if="auditAuth.can('aerial:finance')">
+            <el-button link type="primary" @click="review(row.id, 'approved')">审核通过</el-button>
+            <el-button link type="danger" @click="review(row.id, 'rejected')">拒绝</el-button>
+          </template>
+          <span v-else>待审核</span>
+        </template>
+      </el-table-column>
       <el-table-column label="操作" width="130" fixed="right">
         <template #default="{ row }">
-          <el-button link type="primary" size="small" @click="handleReimburse(row)" v-if="row.reimbursement_status === 'pending_reimbursement'">标记已报销</el-button>
+          <el-button link type="primary" size="small" @click="handleReimburse(row)" v-if="row.review_status === 'approved' && row.reimbursement_status === 'pending_reimbursement'">标记已报销</el-button>
         </template>
       </el-table-column>
       </el-table>
@@ -44,6 +59,7 @@
 </template>
 
 <script setup lang="ts">
+import VehicleMatches from '@/components/payments/VehicleMatches.vue'
 import { computed, ref, reactive, onMounted } from 'vue'
 import { ElMessage, ElMessageBox } from 'element-plus'
 import {
@@ -103,4 +119,11 @@ onMounted(async () => {
   fetchData()
   try { const d = await getAerialPersonnel({ page_size: 100 }); personnelOptions.value = d.items || [] } catch {}
 })
+import { post as reviewPost } from '@/api'
+import { useAuthStore as auditStore } from '@/stores/auth'
+const auditAuth = auditStore()
+async function review(id: string, status: string) {
+  await reviewPost('/finance/vehicle-links/advance/' + id + '/review?status=' + status)
+  await fetchData()
+}
 </script>

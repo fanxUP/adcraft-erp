@@ -50,9 +50,10 @@ from app.models.vehicle import (
     VehicleCostAllocation, VehicleAgentDraft,
 )
 from app.models.aerial import (
-    AerialVehicle, AerialPersonnel, AerialDailyLedger, AerialPersonnelExpense,
+    AerialVehicle, AerialPersonnel, AerialDailyLedger, AerialLedgerParticipant, AerialPersonnelExpense,  # noqa: F401
     AerialPersonnelWage, AerialVehicleCost, AerialSafetyCheck,
-    AerialLedgerAttachment, AerialAgentDraft, AerialLedgerSettlement,
+    AerialLedgerAttachment, AerialAgentDraft, AerialLedgerSettlement, AerialReceiptMatch,  # noqa: F401
+    AerialReceiptRefund,  # noqa: F401
 )
 # These modules were previously imported after run_migrations_online(), which
 # left their tables out of Base.metadata during alembic check/upgrade.
@@ -65,13 +66,18 @@ from app.models.ai_prompt_version import AIPromptVersion
 from app.models.ai_prompt_execution_log import AIPromptExecutionLog
 from app.models.ai_model import AIModel
 from app.models.ai_provider import AIProvider
-from app.models.attendance import AttendanceRule, AttendanceRecord
+from app.models.attendance import AttendanceRule, AttendanceRecord, AttendanceBusinessSource  # noqa: F401
 from app.models.department import Department
 from app.models.employee import Employee
 from app.models.order_task_assignee import OrderTaskAssignee
 from app.models.employment_history import EmploymentHistory
 from app.models.leave import LeaveRequest
 from app.models.salary import SalaryRecord
+from app.models.salary_accounting import (
+    SalaryCostAllocation,  # noqa: F401
+    SalaryCostAllocationBatch,  # noqa: F401
+    SalaryPaymentClaim,  # noqa: F401
+)
 from app.models.salary_grid import (
     SalaryItem,
     SalaryItemTemplate,
@@ -80,6 +86,7 @@ from app.models.salary_grid import (
     SalaryParamValue,
 )
 from app.models.salary_rule import SalaryRule
+from app.models.salary_operation_rule import SalaryOperationRule  # noqa: F401
 from app.ai_assistant.models import AiChatSession, AiChatMessage, AiToolCallLog, AiPendingAction, AiOperationAuditLog
 
 config = context.config

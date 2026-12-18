@@ -96,6 +96,8 @@ async def employee_handover(employee_id: UUID, db=Depends(get_db), current_user=
 async def get_employee(employee_id: str, db=Depends(get_db), current_user=Depends(require_permission('employee:read'))):
     emp = await EmployeeService(db).get_employee(UUID(employee_id))
     if not emp: return {"code": 40401, "message": "员工不存在", "data": None}
+    from app.services.vehicle_people import history
+    emp["vehicle_assignments"] = await history(db, employee_id=UUID(employee_id))
     return success(employee_visible(emp, current_user))
 
 @router.put("/{employee_id}/account")

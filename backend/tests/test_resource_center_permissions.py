@@ -125,3 +125,13 @@ def test_all_resource_center_app_routes_require_the_parent_permission():
 
     for route in resource_routes:
         assert PERM_RESOURCE_CENTER_READ in _dependency_permission_codes(route.dependant), route.path
+
+
+def test_responsible_options_require_vehicle_read_and_form_access():
+    route = next(r for r in vehicles.router.routes if r.path == "/vehicles/responsible-options")
+    assert PERM_VEHICLE_READ in _dependency_permission_codes(route.dependant)
+    assert any(
+        cell.cell_contents == (PERM_VEHICLE_CREATE, PERM_VEHICLE_UPDATE)
+        for dependency in route.dependant.dependencies
+        for cell in (getattr(dependency.call, "__closure__", None) or ())
+    )

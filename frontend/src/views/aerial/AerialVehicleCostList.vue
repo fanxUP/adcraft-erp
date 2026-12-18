@@ -1,7 +1,8 @@
 <template>
   <AppPage>
     <template #header><PageHeader title="车辆费用" description="记录高空车运行、维修和保险等费用，金额展示保持统一。">
-      <template #actions><el-button @click="handleCreate" type="primary">新增费用</el-button></template>
+      <template #actions>
+      <VehicleMatches @changed="fetchData" /><el-button @click="handleCreate" type="primary">新增费用</el-button></template>
     </PageHeader></template>
     <PageToolbar aria-label="车辆费用筛选">
       <el-date-picker v-model="filters.dateRange" type="daterange" range-separator="至" start-placeholder="开始日期" end-placeholder="结束日期" value-format="YYYY-MM-DD" style="width: 260px" />
@@ -13,12 +14,27 @@
     <DataTableShell :state="tableState" aria-label="车辆费用列表">
       <el-table :data="list" stripe>
       <el-table-column prop="cost_date" label="日期" width="115" />
+      <el-table-column prop="ledger_no" label="作业单" min-width="170">
+        <template #default="{ row }">{{ row.ledger_no || (row.ledger_id ? row.ledger_id : '独立费用') }}</template>
+      </el-table-column>
       <el-table-column prop="plate_number" label="车辆" min-width="120" show-overflow-tooltip />
       <el-table-column prop="summary" label="费用摘要" min-width="140" show-overflow-tooltip><template #default="{ row }">{{ row.summary || '—' }}</template></el-table-column>
       <el-table-column prop="amount" label="金额" width="130" align="right"><template #default="{ row }">{{ formatMoney(row.amount) }}</template></el-table-column>
       <el-table-column prop="cost_type" label="费用类型" width="105"><template #default="{ row }">{{ costTypeLabel(row.cost_type) }}</template></el-table-column>
       <el-table-column prop="allocation_type" label="分摊方式" width="105"><template #default="{ row }">{{ allocLabel(row.allocation_type) }}</template></el-table-column>
       <el-table-column prop="remark" label="备注" min-width="180" show-overflow-tooltip />
+      <el-table-column prop="matched_amount" label="已匹配" width="100" />
+          <el-table-column prop="matchable_balance" label="可匹配" width="100" />
+          <el-table-column label="审核" width="170">
+        <template #default="{ row }">
+          <span v-if="row.review_status !== 'pending'">{{ row.review_status === 'approved' ? '已通过' : '已拒绝' }}</span>
+          <template v-else-if="auditAuth.can('aerial:finance')">
+            <el-button link type="primary" @click="review(row.id, 'approved')">审核通过</el-button>
+            <el-button link type="danger" @click="review(row.id, 'rejected')">拒绝</el-button>
+          </template>
+          <span v-else>待审核</span>
+        </template>
+      </el-table-column>
       <el-table-column label="操作" width="120">
         <template #default="{ row }">
           <el-button type="primary" link size="small" @click="handleEdit(row)">编辑</el-button>
@@ -33,8 +49,15 @@
     <el-dialog v-model="dialogVisible" :title="editingId ? '编辑车辆费用' : '新增车辆费用'" width="600px" destroy-on-close :close-on-click-modal="false">
       <el-form :model="form" label-width="100px">
         <el-form-item label="高空车" required>
-          <el-select v-model="form.aerial_vehicle_id" style="width: 100%">
+          <el-select v-model="form.aerial_vehicle_id" @change="form.ledger_id = ''; loadJobs()" style="width: 100%">
             <el-option v-for="v in vehicleOptions" :key="v.id" :label="`${v.vehicle_name} (${v.plate_number})`" :value="v.id" />
+          </el-select>
+        </el-form-item>
+        <el-form-item label="关联作业">
+          <el-select v-model="form.ledger_id" filterable clearable placeholder="留空作为独立费用"
+            :disabled="!form.aerial_vehicle_id" :loading="jobsLoading" @clear="form.ledger_id = ''">
+            <el-option v-for="job in jobs" :key="job.id" :value="job.id"
+              :label="[job.work_date, job.ledger_no, job.customer_name, job.work_location].filter(Boolean).join(' · ')" />
           </el-select>
         </el-form-item>
         <el-row :gutter="16">
@@ -65,9 +88,11 @@
 </template>
 
 <script setup lang="ts">
+import VehicleMatches from '@/components/payments/VehicleMatches.vue'
 import { computed, ref, reactive, onMounted } from 'vue'
 import { ElMessage, ElMessageBox } from 'element-plus'
 import {
+  getAerialLedgers, type AerialLedger,
   getAerialVehicleCosts,
   createAerialVehicleCost,
   updateAerialVehicleCost,
@@ -88,7 +113,7 @@ const list = ref<AerialVehicleCost[]>([]); const total = ref(0); const page = re
 const vehicleOptions = ref<AerialVehicle[]>([])
 const personnelOptions = ref<AerialPersonnel[]>([])
 const filters = reactive({ dateRange: [] as string[], cost_type: '' })
-const form = reactive({ aerial_vehicle_id: '', cost_date: '', cost_type: '', amount: 0, allocation_type: 'none', payer_id: '', summary: '', remark: '' })
+const form = reactive({ ledger_id: '', aerial_vehicle_id: '', cost_date: '', cost_type: '', amount: 0, allocation_type: 'none', payer_id: '', summary: '', remark: '' })
 const loadError = ref('')
 const tableState = computed(() => loading.value ? 'loading' : loadError.value ? 'error' : list.value.length ? 'ready' : 'empty')
 
@@ -111,15 +136,36 @@ async function fetchData() {
   } catch (error: unknown) { loadError.value = getErrorMessage(error); ElMessage.error(loadError.value) } finally { loading.value = false }
 }
 
+const jobs = ref<AerialLedger[]>([])
+const jobsLoading = ref(false)
+let jobsRequest = 0
+async function loadJobs() {
+  const id = ++jobsRequest
+  const vehicle = form.aerial_vehicle_id
+  jobs.value = []
+  jobsLoading.value = true
+  try {
+    for (let page = 1; vehicle; page++) {
+      const res = await getAerialLedgers({ aerial_vehicle_id: vehicle, page, page_size: 100 })
+      if (id !== jobsRequest) return
+      jobs.value.push(...res.items)
+      if (!res.items.length || jobs.value.length >= res.total) break
+    }
+  } catch (error) { ElMessage.error(getErrorMessage(error)) }
+  finally { if (id === jobsRequest) jobsLoading.value = false }
+}
+
 function handleCreate() {
   editingId.value = ''
-  Object.assign(form, { aerial_vehicle_id: '', cost_date: '', cost_type: '', amount: 0, allocation_type: 'none', payer_id: '', summary: '', remark: '' })
+  Object.assign(form, { ledger_id: '', aerial_vehicle_id: '', cost_date: '', cost_type: '', amount: 0, allocation_type: 'none', payer_id: '', summary: '', remark: '' })
+  loadJobs()
   dialogVisible.value = true
 }
 
 function handleEdit(row: AerialVehicleCost) {
   editingId.value = row.id
   Object.assign(form, {
+    ledger_id: row.ledger_id || '',
     aerial_vehicle_id: row.aerial_vehicle_id,
     cost_date: row.cost_date ? row.cost_date + 'T00:00:00' : '',
     cost_type: row.cost_type,
@@ -129,6 +175,7 @@ function handleEdit(row: AerialVehicleCost) {
     summary: row.summary || '',
     remark: row.remark || '',
   })
+  loadJobs()
   dialogVisible.value = true
 }
 
@@ -169,4 +216,11 @@ onMounted(async () => {
   try { const v = await getAerialVehicles({ page_size: 100 }); vehicleOptions.value = v.items || [] } catch {}
   try { const d = await getAerialPersonnel({ page_size: 100 }); personnelOptions.value = d.items || [] } catch {}
 })
+import { post as reviewPost } from '@/api'
+import { useAuthStore as auditStore } from '@/stores/auth'
+const auditAuth = auditStore()
+async function review(id: string, status: string) {
+  await reviewPost('/finance/vehicle-links/aerial/' + id + '/review?status=' + status)
+  await fetchData()
+}
 </script>

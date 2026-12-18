@@ -3,6 +3,7 @@ from decimal import Decimal
 from typing import Annotated, Literal
 from uuid import UUID
 
+from app.schemas.vehicle_finance import FinanceLinks
 from pydantic import BaseModel, Field, StringConstraints
 
 
@@ -37,7 +38,7 @@ class OpeningBalanceSet(BaseModel):
     amount: Decimal = Field(ge=0, max_digits=14, decimal_places=2)
 
 
-class BankLedgerEntryCreate(BaseModel):
+class BankLedgerEntryCreate(FinanceLinks):
     request_id: UUID
     entry_date: date
     direction: Literal["income", "expense"]
@@ -52,7 +53,7 @@ class BankLedgerEntryCreate(BaseModel):
     order_id: UUID | None = None
 
 
-class BankLedgerEntryUpdate(BaseModel):
+class BankLedgerEntryUpdate(FinanceLinks):
     entry_date: date
     direction: Literal["income", "expense"]
     amount: Decimal = Field(gt=0, max_digits=14, decimal_places=2)

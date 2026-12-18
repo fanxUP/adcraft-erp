@@ -1,7 +1,9 @@
 """高空作业车台账模块 — API 路由"""
 import json
 import uuid as _uuid
+from datetime import date
 from typing import Optional
+from uuid import UUID
 from urllib.parse import quote
 
 from fastapi import APIRouter, Body, Depends, File, Form, HTTPException, Query, Request, UploadFile
@@ -11,6 +13,7 @@ from app.core.database import get_db
 from app.core.deps import get_current_user
 from app.core.permissions import (
     require_permission,
+    require_all_permissions,
     PERM_AERIAL_READ,
     PERM_AERIAL_CREATE,
     PERM_AERIAL_UPDATE,
@@ -19,15 +22,23 @@ from app.core.permissions import (
     PERM_AERIAL_WAGE,
 )
 from app.models.user import User
-from app.schemas.aerial import AerialAgentMessageIngest, AerialAgentDraftConfirm, AerialAgentDraftReject
+from app.schemas.aerial import (
+    AerialAgentMessageIngest, AerialAgentDraftConfirm, AerialAgentDraftReject,
+    AerialReceiptPreviewInput, AerialReceiptMatchInput, AerialReceiptReverseInput,
+    AerialReceiptNewPreviewInput, AerialReceiptRegisterInput,
+    AerialReceiptRefundPreviewInput, AerialReceiptRefundInput,
+)
 from app.schemas.common import success, success_paginated
 from app.services.aerial_service import AerialService
+from app.services.aerial_receipt_service import AerialReceiptService
+from app.services.operation_log_service import log_operation
 
 
 # ── Routers ─────────────────────────────────────────────────────────────────
 
 router = APIRouter(prefix="/aerial/vehicles", tags=["Aerial Vehicles"])
 personnel_router = APIRouter(prefix="/aerial/personnel", tags=["Aerial Personnel"])
+profit_router = APIRouter(prefix="/aerial/profit-checks", tags=["Aerial Profit"])
 ledger_router = APIRouter(prefix="/aerial/ledgers", tags=["Aerial Ledgers"])
 expense_router = APIRouter(prefix="/aerial/personnel-expenses", tags=["Aerial Personnel Expenses"])
 wage_router = APIRouter(prefix="/aerial/personnel-wages", tags=["Aerial Personnel Wages"])
@@ -37,11 +48,190 @@ attachment_router = APIRouter(prefix="/aerial/attachments", tags=["Aerial Attach
 dashboard_router = APIRouter(prefix="/aerial/dashboard", tags=["Aerial Dashboard"])
 report_router = APIRouter(prefix="/aerial/reports", tags=["Aerial Reports"])
 attendance_router = APIRouter(prefix="/aerial/attendance", tags=["Aerial Attendance"])
+receipt_router = APIRouter(prefix="/aerial/receipt-matches", tags=["Aerial Receipt Matches"])
 
 
 def _svc(db, user, request) -> AerialService:
     ip = request.client.host if request.client else ""
     return AerialService(db, user, ip)
+
+
+@receipt_router.get("/sources")
+async def list_aerial_receipt_sources(
+    keyword: str | None = Query(None, max_length=120),
+    date_from: date | None = Query(None),
+    date_to: date | None = Query(None),
+    entry_id: _uuid.UUID | None = Query(None),
+    limit: int = Query(100, ge=1, le=200),
+    db: AsyncSession = Depends(get_db),
+    current_user: User = Depends(require_all_permissions(PERM_AERIAL_READ, "company_account:ledger_read")),
+):
+    try:
+        return success(await AerialReceiptService(db, current_user).list_sources(
+            keyword=keyword, date_from=date_from, date_to=date_to, entry_id=entry_id, limit=limit,
+        ))
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+
+
+@receipt_router.post("/preview")
+async def preview_aerial_receipt_match(
+    data: AerialReceiptPreviewInput,
+    db: AsyncSession = Depends(get_db),
+    current_user: User = Depends(require_all_permissions(PERM_AERIAL_READ, "company_account:ledger_read")),
+):
+    try:
+        allocations = [item.model_dump() for item in data.allocations]
+        return success(await AerialReceiptService(db, current_user).preview(data.bank_entry_id, allocations))
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+
+
+@receipt_router.post("/new/preview")
+async def preview_new_aerial_receipt(
+    data: AerialReceiptNewPreviewInput,
+    db: AsyncSession = Depends(get_db),
+    current_user: User = Depends(require_all_permissions(PERM_AERIAL_READ, "company_account:ledger_create")),
+):
+    try:
+        return success(await AerialReceiptService(db, current_user).preview_new_receipt(
+            data.account_id, data.entry_date, data.amount,
+            [item.model_dump() for item in data.allocations],
+        ))
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+
+
+@receipt_router.post("/new")
+async def register_new_aerial_receipt(
+    data: AerialReceiptRegisterInput,
+    request: Request,
+    db: AsyncSession = Depends(get_db),
+    current_user: User = Depends(require_all_permissions(PERM_AERIAL_FINANCE, "company_account:ledger_create")),
+):
+    try:
+        result = await AerialReceiptService(db, current_user).create_new_receipt(
+            account_id=data.account_id,
+            entry_date=data.entry_date,
+            amount=data.amount,
+            allocations=[item.model_dump() for item in data.allocations],
+            request_id=data.request_id,
+            version=data.version,
+            reason=data.reason,
+            counterparty_name=data.counterparty_name,
+            summary=data.summary,
+        )
+        if not result.get("idempotent"):
+            await log_operation(
+                db,
+                current_user.id,
+                current_user.real_name or current_user.username,
+                "aerial_receipt",
+                UUID(result["bank_entry_id"]),
+                "create_and_match",
+                ip_address=request.client.host if request.client else None,
+                after_data={
+                    "bank_entry_id": result["bank_entry_id"],
+                    "amount": str(data.amount),
+                    "ledger_ids": [str(item.ledger_id) for item in data.allocations],
+                    "reason": data.reason,
+                },
+            )
+        return success(result)
+    except ValueError as exc:
+        await db.rollback()
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+
+
+@receipt_router.post("")
+async def match_aerial_receipt(
+    data: AerialReceiptMatchInput,
+    db: AsyncSession = Depends(get_db),
+    current_user: User = Depends(require_all_permissions(PERM_AERIAL_FINANCE, "company_account:ledger_read")),
+):
+    try:
+        result = await AerialReceiptService(db, current_user).match(
+            data.bank_entry_id,
+            [item.model_dump() for item in data.allocations],
+            request_id=data.request_id,
+            version=data.version,
+            reason=data.reason,
+        )
+        return success(result)
+    except ValueError as exc:
+        await db.rollback()
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+
+
+@receipt_router.post("/{match_id}/refund-preview")
+async def preview_aerial_receipt_refund(
+    match_id: _uuid.UUID,
+    data: AerialReceiptRefundPreviewInput,
+    db: AsyncSession = Depends(get_db),
+    current_user: User = Depends(require_all_permissions(PERM_AERIAL_READ, "company_account:ledger_create")),
+):
+    try:
+        return success(await AerialReceiptService(db, current_user).preview_refund(
+            match_id, data.account_id, data.entry_date, data.amount,
+        ))
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+
+
+@receipt_router.post("/{match_id}/refund")
+async def register_aerial_receipt_refund(
+    match_id: _uuid.UUID,
+    data: AerialReceiptRefundInput,
+    request: Request,
+    db: AsyncSession = Depends(get_db),
+    current_user: User = Depends(require_all_permissions(PERM_AERIAL_FINANCE, "company_account:ledger_create")),
+):
+    try:
+        result = await AerialReceiptService(db, current_user).register_refund(
+            match_id,
+            account_id=data.account_id,
+            entry_date=data.entry_date,
+            amount=data.amount,
+            request_id=data.request_id,
+            version=data.version,
+            reason=data.reason,
+            counterparty_name=data.counterparty_name,
+            summary=data.summary,
+        )
+        if not result.get("idempotent"):
+            await log_operation(
+                db,
+                current_user.id,
+                current_user.real_name or current_user.username,
+                "aerial_receipt_refund",
+                UUID(result["refund_entry_id"]),
+                "register",
+                ip_address=request.client.host if request.client else None,
+                after_data={
+                    "refund_entry_id": result["refund_entry_id"],
+                    "match_id": str(match_id),
+                    "amount": str(data.amount),
+                    "reason": data.reason,
+                },
+            )
+        return success(result)
+    except ValueError as exc:
+        await db.rollback()
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+
+
+@receipt_router.post("/{match_id}/reverse")
+async def reverse_aerial_receipt_match(
+    match_id: _uuid.UUID,
+    data: AerialReceiptReverseInput,
+    db: AsyncSession = Depends(get_db),
+    current_user: User = Depends(require_all_permissions(PERM_AERIAL_FINANCE, "company_account:ledger_read")),
+):
+    try:
+        return success(await AerialReceiptService(db, current_user).reverse(match_id, reason=data.reason))
+    except ValueError as exc:
+        await db.rollback()
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
 
 
 # ── 高空车档案 ──────────────────────────────────────────────────────────────
@@ -317,6 +507,7 @@ async def delete_personnel_attachment(
 
 @ledger_router.get("")
 async def list_ledgers(
+    aerial_vehicle_id: str = Query(""),
     date_from: str = Query("", description="开始日期"),
     date_to: str = Query("", description="结束日期"),
     personnel_id: str = Query(""),
@@ -335,13 +526,13 @@ async def list_ledgers(
     items, total = await svc.list_ledgers(
         page=page, page_size=page_size,
         date_from=date_from, date_to=date_to, personnel_id=personnel_id,
-        customer_name=customer_name, work_location=work_location,
+        aerial_vehicle_id=aerial_vehicle_id, customer_name=customer_name, work_location=work_location,
         payment_status=payment_status,
         sort_by=sort_by, sort_order=sort_order,
     )
     summary = await svc.get_ledger_totals(
         date_from=date_from, date_to=date_to, personnel_id=personnel_id,
-        customer_name=customer_name, work_location=work_location,
+        aerial_vehicle_id=aerial_vehicle_id, customer_name=customer_name, work_location=work_location,
         payment_status=payment_status,
     )
     return success({"items": items, "total": total, "page": page, "page_size": page_size, "summary": summary})
@@ -450,7 +641,7 @@ async def delete_ledger(
         result = await svc.delete_ledger(ledger_id)
         return success(result)
     except ValueError as e:
-        raise HTTPException(status_code=404, detail=str(e))
+        raise HTTPException(status_code=404 if "不存在" in str(e) else 409, detail=str(e))
 
 
 # ── 人员垫付 ──────────────────────────────────────────────────────────────
@@ -543,8 +734,12 @@ async def pay_wage(
     request: Request = None,
 ):
     svc = _svc(db, current_user, request)
-    result = await svc.pay_wage(wage_id, data.get("remark", ""))
-    return success(result)
+    try:
+        result = await svc.pay_wage(wage_id, data.get("remark", ""))
+        return success(result)
+    except ValueError as error:
+        await db.rollback()
+        return {"code": 40001, "message": str(error), "data": None}
 
 
 # ── 车辆费用 ────────────────────────────────────────────────────────────────
@@ -596,7 +791,7 @@ async def update_cost(
         result = await svc.update_cost(cost_id, data)
         return success(result)
     except ValueError as e:
-        raise HTTPException(status_code=404, detail=str(e))
+        raise HTTPException(status_code=404 if "不存在" in str(e) else 409, detail=str(e))
 
 
 @cost_router.delete("/{cost_id}")
@@ -611,7 +806,7 @@ async def delete_cost(
         result = await svc.delete_cost(cost_id)
         return success(result)
     except ValueError as e:
-        raise HTTPException(status_code=404, detail=str(e))
+        raise HTTPException(status_code=404 if "不存在" in str(e) else 409, detail=str(e))
 
 
 # ── 安全检查 ────────────────────────────────────────────────────────────────
@@ -741,8 +936,20 @@ async def report_monthly(
     return success(result)
 
 
+@profit_router.post("/preview")
+async def preview_profits(
+    request: Request,
+    db: AsyncSession = Depends(get_db),
+    current_user: User = Depends(require_permission(PERM_AERIAL_FINANCE)),
+):
+    return success(await _svc(db, current_user, request).preview_profits())
+
+
 @report_router.get("/receivables")
 async def report_receivables(
+    date_from: str = Query(""),
+    date_to: str = Query(""),
+    customer_name: str = Query(""),
     page: int = Query(1, ge=1),
     page_size: int = Query(20, ge=1, le=100),
     db: AsyncSession = Depends(get_db),
@@ -750,7 +957,9 @@ async def report_receivables(
     request: Request = None,
 ):
     svc = _svc(db, current_user, request)
-    result = await svc.get_report_receivables(page, page_size)
+    result = await svc.get_report_receivables(
+        page, page_size, date_from=date_from, date_to=date_to, customer_name=customer_name,
+    )
     return success(result)
 
 
