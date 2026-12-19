@@ -140,7 +140,7 @@
                   <div class="ledger-row-actions">
                     <el-button text type="primary" @click="showAccountLedger(row.account_id)">查看账户</el-button>
                     <el-button
-                      v-if="canClaimSalary && row.entry_type === 'manual' && row.expense_amount > 0"
+                      v-if="canClaimSalary && row.entry_type === 'manual' && row.category === '员工工资' && row.expense_amount > 0"
                       text type="primary" @click="openSalaryClaim(row.id)"
                     >认领工资</el-button>
                     <el-button
@@ -260,7 +260,7 @@
                 <template #default="{ row }">
                   <div v-if="row.entry_type === 'manual'" class="ledger-row-actions">
                     <el-button
-                      v-if="canClaimSalary && row.expense_amount > 0"
+                      v-if="canClaimSalary && row.category === '员工工资' && row.expense_amount > 0"
                       text type="primary" :disabled="mutating" @click="openSalaryClaim(row.id)"
                     >认领工资</el-button>
                     <el-button
