@@ -8,6 +8,8 @@
       <div style="display: flex; justify-content: space-between; align-items: center; margin: 16px 0">
       <h2 style="margin: 0; color: var(--ad-text)">订单 {{ order.order_no }}</h2>
       <div style="display: flex; align-items: center; gap: 8px">
+      <el-button v-if="authStore.can('acceptance:read') && !['pending_confirm', 'cancelled'].includes(order.status)"
+        :loading="openingAcceptance" @click="openAcceptance" plain>办理验收</el-button>
       <el-button v-if="canEditItems" @click="router.push(`/orders/${order.id}/edit`)" type="primary" plain>
         编辑订单
       </el-button>
@@ -20,6 +22,9 @@
 
       <OrderDeleteDialog v-model="deleteVisible" :order-id="order.id" @deleted="router.push('/orders')" />
       <el-tabs v-model="activeTab">
+        <el-tab-pane v-if="authStore.can('order:read')" label="岗位复核" name="reviews" lazy>
+          <OrderReviews v-if="activeTab === 'reviews'" :order-id="order.id" />
+        </el-tab-pane>
         <el-tab-pane v-if="authStore.can('order:read')" label="变更与资金处理" name="changes"><OrderChangePanel :order-id="order.id" @updated="fetchOrder" /></el-tab-pane>
         <el-tab-pane label="基本信息" name="info">
           <OrderProjectOverview
@@ -500,6 +505,7 @@
 </template>
 
 <script setup lang="ts">
+import OrderReviews from "@/components/orders/OrderReviews.vue"
 import { formatDate, formatDateTimeFull } from '@/utils/datetime'
 import { ref, computed, onMounted } from 'vue'
 import { Printer } from '@element-plus/icons-vue'
@@ -525,6 +531,7 @@ import {
 import { getSystemSettings } from '@/api/admin'
 import { getDesignTasks, getProductionTasks, getInstallationTasks } from '@/api/tasks'
 import { ProgressBar, StatusTag } from '@/components/ui'
+import { getAcceptances, createAcceptance } from '@/api/acceptances'
 import { ElMessage, ElMessageBox } from 'element-plus'
 import { useAuthStore } from '@/stores/auth'
 import { buildOrderItemSections, formatOrderItemSpec, orderItemFormula } from '@/utils/orderItemPresentation'
@@ -548,8 +555,34 @@ const loading = ref(false)
 const changing = ref(false)
 const tasksLoading = ref(false)
 const order = ref<OrderDetailResponse | null>(null)
+const openingAcceptance = ref(false)
+async function openAcceptance() {
+  const source = order.value
+  if (!source || openingAcceptance.value || !authStore.can('acceptance:read')) return
+  openingAcceptance.value = true
+  try {
+    const { items } = await getAcceptances({ order_id: source.id, page_size: 1 })
+    if (order.value?.id !== source.id) return
+    if (items.length) {
+      await router.push('/acceptances/' + items[0].id)
+      return
+    }
+    if (!authStore.can('acceptance:create')) {
+      ElMessage.info('该订单还没有验收单，请联系有权限的同事创建')
+      return
+    }
+    await ElMessageBox.confirm('将从当前订单带入明细，创建验收草稿。', '办理验收', { confirmButtonText: '创建草稿' })
+    if (order.value?.id !== source.id) return
+    const draft = await createAcceptance({ order_id: source.id })
+    await router.push('/acceptances/' + draft.id)
+  } catch (err) {
+    if (err !== 'cancel' && err !== 'close') ElMessage.error(err instanceof Error ? err.message : '验收办理失败，请重新核对')
+  } finally {
+    openingAcceptance.value = false
+  }
+}
 const deleteVisible = ref(false)
-const activeTab = ref(route.query.tab === 'changes' ? 'changes' : 'info')
+const activeTab = ref(route.query.tab === 'reviews' ? 'reviews' : route.query.tab === 'changes' ? 'changes' : 'info')
 // 状态管理由 OrderWorkflow 组件接管
 
 const designTasks = ref<DesignTaskResponse[]>([])

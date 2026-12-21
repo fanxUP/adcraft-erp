@@ -14,8 +14,11 @@
         </div>
       </div>
       <div class="title-actions">
+        <el-tag v-if="fromContract">{{ framework ? '保存后关联框架合同 '+framework.number : '框架合同尚未载入' }}</el-tag>
         <el-button @click="goBack">取消</el-button>
-        <el-button type="primary" :loading="saving" :disabled="!canEdit" @click="handleSave">
+        <el-button v-if="isCreate && auth.can('order:change_status')" type="primary" plain
+          :disabled="!canEdit || uploadingImages.size > 0" :loading="saving" @click="handleSave(true)">保存并确认</el-button>
+        <el-button type="primary" :loading="saving" :disabled="!canEdit || uploadingImages.size > 0" @click="handleSave()">
           {{ isCreate ? '保存为待确认' : '保存订单' }}
         </el-button>
       </div>
@@ -58,7 +61,7 @@
             filterable
             allow-create
             default-first-option
-            :disabled="!canEdit"
+            :disabled="!canEdit || fromContract"
             style="width: 260px"
             @visible-change="onCustomerVisible"
             @blur="onCustomerBlur"
@@ -166,8 +169,8 @@
                 <el-form-item label="样图">
                   <div class="image-cell">
                     <el-image v-if="row.item.image_url" :src="row.item.image_url" :preview-src-list="[row.item.image_url]" fit="cover" class="item-image" />
-                    <el-upload v-if="canEdit" :show-file-list="false" :http-request="(option: UploadRequestOptions) => handleImageUpload(option, row.item)" accept="image/*"><el-button size="small">{{ row.item.image_url ? '替换样图' : '上传样图' }}</el-button></el-upload>
-                    <el-button v-if="canEdit && row.item.image_url" text type="danger" @click="row.item.image_url = ''">移除</el-button>
+                    <el-upload v-if="canEdit" :show-file-list="false" :http-request="(option: UploadRequestOptions) => handleImageUpload(option, row.item)" accept=".jpg,.jpeg,.png,.webp" :disabled="saving || uploadingImages.has(rowKeyFor(row.item))"><el-button size="small" :loading="uploadingImages.has(rowKeyFor(row.item))">{{ row.item.image_url ? '替换样图' : '上传样图' }}</el-button></el-upload>
+                    <el-button v-if="canEdit && row.item.image_url && !uploadingImages.has(rowKeyFor(row.item))" text type="danger" @click="row.item.image_url = ''">移除</el-button>
                   </div>
                 </el-form-item>
                 <el-form-item label="备注" class="item-remark"><el-input v-model="row.item.remark" type="textarea" :rows="2" :disabled="!canEdit" /></el-form-item>
@@ -384,7 +387,8 @@ import Sortable from 'sortablejs'
 import { onBeforeRouteLeave, useRoute, useRouter } from 'vue-router'
 import { ElMessage, ElMessageBox, type UploadRequestOptions } from 'element-plus'
 import { getCustomers, getCustomer } from '@/api/customers'
-import { createOrder, getOrder, getOrderItemEditability, previewOrderEdit, saveOrderEdit, previewOrderImport } from '@/api/orders'
+import { getContract, linkOrdersToContract } from '@/api/contracts'
+import { changeOrderStatus, createOrder, getOrder, getOrderItemEditability, previewOrderEdit, saveOrderEdit, previewOrderImport } from '@/api/orders'
 import { apiClient, get } from '@/api/index'
 import { useAuthStore } from '@/stores/auth'
 import { newRequestId } from '@/utils/requestId'
@@ -405,11 +409,14 @@ const router = useRouter()
 const orderId = computed(() => String(route.params.id || ''))
 const isCreate = computed(() => !orderId.value)
 const auth = useAuthStore()
+const framework = ref<{id:string; customer:string; number:string}>()
+const fromContract = computed(() => isCreate.value && !!route.query.framework)
 const creationRequestId = newRequestId()
 const order = ref<OrderDetailResponse | null>(null)
 const itemEditability = ref<OrderItemEditabilityResponse | null>(null)
 const loading = ref(false)
 const saving = ref(false)
+const uploadingImages = ref(new Set<string>())
 const customerOptions = ref<CustomerResponse[]>([])
 const contactOptions = ref<ContactResponse[]>([])
 const customerSelectRef = ref()
@@ -975,8 +982,13 @@ function buildPayload() {
   }
 }
 
-async function handleSave() {
+async function handleSave(confirmNow = false) {
+  if (saving.value || uploadingImages.value.size) return
   if (!canEdit.value) return
+  if (fromContract.value && (!framework.value || framework.value.id !== route.query.framework ||
+    framework.value.customer !== form.customer_id || !auth.canAll(['contract:read','contract:update']))) {
+    ElMessage.warning('请从有效的框架合同重新进入'); return
+  }
   if (!form.customer_id.trim()) { ElMessage.warning('请先选择或填写客户'); return }
   if (!form.project_name.trim()) { ElMessage.warning('请填写项目名称'); return }
   const unnamed = items.value.find(item => !item.item_name.trim())
@@ -990,7 +1002,23 @@ async function handleSave() {
       const result = await createOrder({request_id: creationRequestId, capture_id: typeof route.query.capture_id === 'string' ? route.query.capture_id : undefined, order_date: form.order_date, header: buildHeaderPayload(),
         items: items.value.map((item, index) => serializeOrderItemDraft(item, index)), groups: buildOrderGroupPayload(items.value, [], groups.value)})
       captureCleanSnapshot()
-      ElMessage.success('订单已保存为待确认，确认后即可安排执行')
+      if (fromContract.value && framework.value) {
+        try {
+          await linkOrdersToContract(framework.value.id, [result.id])
+        } catch {
+          ElMessage.warning('订单已保存，合同关联未确认。请核对合同项目，无需重复建单')
+          await router.replace('/orders/'+result.id)
+          return
+        }
+      }
+      if (confirmNow && auth.can('order:change_status')) {
+        try {
+          await changeOrderStatus(result.id, { to_status: 'confirmed' })
+          ElMessage.success('订单已保存并确认')
+        } catch {
+          ElMessage.warning('订单已保存，请在详情核对确认状态，无需重新建单')
+        }
+      } else ElMessage.success('订单已保存为待确认，确认后即可安排执行')
       await router.replace(`/orders/${result.id}`)
     } catch (error: unknown) { ElMessage.error(error instanceof Error ? error.message : '保存失败，请重试') }
     finally { saving.value = false }
@@ -1081,13 +1109,16 @@ function cancelImpactConfirmation() {
 }
 
 async function handleImageUpload(option: { file: File }, item: OrderItemResponse) {
+  const key = rowKeyFor(item)
+  if (saving.value || uploadingImages.value.has(key)) return
+  uploadingImages.value.add(key)
   try {
-    if (isCreate.value) { ElMessage.warning('请先保存订单，再上传明细图片'); return }
-    if (!item.id) { ElMessage.warning('请先保存新增明细，再上传样图'); return }
-    const result = await uploadAttachment('order_item', item.id, option.file, 'image')
+    // 样图由附件接口授权登记，实际关联随明细的 image_url 一并保存。
+    const result = await uploadAttachment('order_item', item.id || newRequestId(), option.file, 'image')
     item.image_url = `/uploads/${result.file_path}`
-    ElMessage.success('上传成功')
-  } catch { ElMessage.error('上传失败') }
+    ElMessage.success('样图已上传，保存订单后生效')
+  } catch { ElMessage.error('样图上传失败，请重试') }
+  finally { uploadingImages.value.delete(key) }
 }
 
 
@@ -1215,7 +1246,18 @@ onMounted(async () => {
   await loadCustomers()
   if (isCreate.value) {
     items.value = [newItem()]
-    if (typeof route.query.capture_id === 'string') {
+    if (typeof route.query.framework === 'string' && auth.canAll(['contract:read','contract:update'])) {
+      const contract = await getContract(route.query.framework)
+      if (contract.contract_type !== '框架合同' || !contract.customer_id) {
+        ElMessage.warning('框架合同或客户无效'); return
+      }
+      await includeLinkedCustomer(contract.customer_id)
+      if (!isExistingCustomer(contract.customer_id)) {
+        ElMessage.warning('合同客户无法加载，请检查客户权限'); return
+      }
+      framework.value = {id:contract.id, customer:contract.customer_id, number:contract.contract_no}
+      form.customer_id = contract.customer_id
+    } else if (typeof route.query.capture_id === 'string') {
       const capture = await get<{ document_name?: string; session_code: string }>(`/cdr/captures/${route.query.capture_id}`)
       form.project_name = capture.document_name || '图稿订单'
       items.value[0]!.item_name = capture.document_name || '图稿明细（待完善）'

@@ -1032,29 +1032,76 @@ class AerialService:
         items = await self.repo.list_safety_checks(ledger_id, check_type)
         return [self._safety_check_to_dict(s) for s in items]
 
+    async def _validate_preflight(self, ledger):
+        from datetime import timedelta
+        from app.models.aerial import AerialVehicle, AerialSafetyCheck
+        from app.models.leave import LeaveRequest
+
+        if ledger.actual_end_time or any(c.check_type == "after_work" for c in ledger.safety_checks):
+            raise ValueError("作业已结束，不能追加出车前检查")
+        vehicle = await self.db.get(AerialVehicle, ledger.aerial_vehicle_id,
+                                    with_for_update=True, populate_existing=True)
+        if (not vehicle or vehicle.deleted_at or vehicle.status not in ("available", "in_use")
+                or not ledger.plate_number or vehicle.plate_number != ledger.plate_number):
+            raise ValueError("车辆已停用、不可用或车牌与台账不符")
+        person = await self.db.get(AerialPersonnel, ledger.personnel_id,
+                                   with_for_update=True, populate_existing=True)
+        await check_dispatch(self.db, AerialPersonnel, ledger.personnel_id, ledger.work_date)
+        day = ledger.work_date.date()
+        if not person or person.personnel_type not in ("driver", "operator") or not person.license_type:
+            raise ValueError("请核对主作业人员及驾驶资格")
+        for expiry, label in ((vehicle.inspection_expire_date, "年检"), (vehicle.insurance_expire_date, "保险"),
+                              (person.license_expire_date, "驾驶证")):
+            if not expiry or expiry.date() < day:
+                raise ValueError(f"{label}有效期缺失或已过期")
+        if person.employee_id and await self.db.scalar(select(LeaveRequest.id).where(
+            LeaveRequest.employee_id == person.employee_id, LeaveRequest.status == "approved",
+            LeaveRequest.start_date <= day, LeaveRequest.end_date >= day).limit(1)):
+            raise ValueError("作业人员当天已请假")
+        start = datetime.combine(day, datetime.min.time())
+        L, C = AerialDailyLedger, AerialSafetyCheck
+        if await self.db.scalar(select(L.id).where(
+            L.id != ledger.id, L.work_date >= start, L.work_date < start + timedelta(days=1),
+            or_(L.aerial_vehicle_id == vehicle.id, L.personnel_id == person.id),
+            L.actual_end_time.is_(None),
+            or_(L.actual_start_time.is_not(None), L.safety_checks.any(and_(
+                C.check_type == "before_work", C.check_result == "passed"))),
+            ~L.safety_checks.any(C.check_type == "after_work"),
+        ).limit(1)):
+            raise ValueError("当天车辆或人员仍在其他作业中，请先核实收车情况")
+
     async def create_safety_check(self, data: dict):
+        from app.schemas.aerial import AerialSafetyCheckCreate
+
+        checks = [key for key in AerialSafetyCheckCreate.model_fields if key.endswith("_ok")]
+        if any(type(data.get(key)) is not bool for key in checks):
+            raise ValueError("请逐项完成安全检查")
+        expected = data.get("expected_assignment")
+        data = AerialSafetyCheckCreate.model_validate(data).model_dump()
         data["ledger_id"] = uuid.UUID(data["ledger_id"])
-        if data.get("checker_id"):
-            data["checker_id"] = uuid.UUID(data["checker_id"])
-
-        # 判断检查结果
-        checks = [
-            "vehicle_appearance_ok", "tire_ok", "brake_ok", "light_ok",
-            "hydraulic_system_ok", "outriggers_ok", "platform_ok",
-            "safety_belt_ok", "warning_equipment_ok", "extinguisher_ok",
-            "documents_ok", "weather_ok", "site_risk_ok",
-        ]
-        all_ok = all(data.get(c, True) for c in checks)
-        if not all_ok:
+        data["checker_id"] = self._user_id()
+        ledger = await self.repo.get_ledger(data["ledger_id"], lock=True)
+        if not ledger:
+            raise ValueError("台账不存在")
+        if expected is not None and expected != [
+            str(ledger.aerial_vehicle_id), str(ledger.personnel_id), ledger.work_date.date().isoformat(),
+            ledger.plate_number,
+        ]:
+            raise ValueError("台账车辆、人员或日期已变更，请重新打开检查")
+        if data["check_type"] not in ("before_work", "after_work"):
+            raise ValueError("检查类型无效")
+        if not all(data[key] for key in checks):
             data["check_result"] = "failed"
-            # 更新台账异常标记
-            ledger = await self.repo.get_ledger(data["ledger_id"])
-            if ledger:
-                await self.repo.update_ledger(ledger, {
-                    "abnormal_flag": True,
-                    "abnormal_description": data.get("issue_description", "安全检查未通过"),
-                })
-
+        if data["check_result"] not in ("passed", "failed", "need_attention"):
+            raise ValueError("检查结果无效")
+        if data["check_result"] != "passed":
+            issue = (data.get("issue_description") or "").strip()
+            if not issue:
+                raise ValueError("请填写异常摘要")
+            ledger.abnormal_flag = True
+            ledger.abnormal_description = "\n".join(filter(None, (ledger.abnormal_description, issue)))
+        elif data["check_type"] == "before_work":
+            await self._validate_preflight(ledger)
         obj = await self.repo.create_safety_check(data)
         return self._safety_check_to_dict(obj)
 

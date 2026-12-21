@@ -199,6 +199,7 @@ class OutsourceService:
         related_doc_type: str | None,
         source_task_type: str | None,
         source_task_id: UUID | None,
+        *, resuming: bool = False,
     ) -> None:
         """Validate known internal-task references and their parent order."""
         if source_task_type is None and source_task_id is None:
@@ -221,6 +222,9 @@ class OutsourceService:
         source_task = await self.db.get(model, source_task_id)
         if not source_task:
             raise ValueError(f"来源任务不存在（{source_task_type}）")
+        if resuming and (source_task.status in {"completed", "cancelled"}
+                         or source_task.scope_status == "review_required"):
+            raise ValueError("来源任务已结束或待复核，不能恢复外协作业")
         source_order_id = getattr(source_task, "document_id", None)
         if source_order_id != related_doc_id:
             raise ValueError("来源内部任务不属于所选订单")
@@ -946,13 +950,14 @@ class OutsourceService:
         if not task:
             raise ValueError("外协任务不存在")
         if task.status == "cancelled":
-            raise ValueError("已取消的外协任务不能编辑，请从回收站流程恢复")
+            raise ValueError("已取消的外协任务不能编辑，如需重新委托请新建任务")
         if task.status == "settled":
             raise ValueError("已结算的外协任务不能编辑")
         data = self._normalize_task_data(data)
         candidate_vendor = data.get("vendor_id", task.vendor_id)
         candidate_type = data.get("task_type", task.task_type)
-        if candidate_vendor != task.vendor_id or candidate_type != task.task_type:
+        if (candidate_vendor != task.vendor_id or candidate_type != task.task_type
+                or (task.status == "pending" and data.get("status") == "in_progress")):
             await self._validate_task_vendor(candidate_vendor, candidate_type)
 
         old_item_id = getattr(task, "order_item_id", None)
@@ -1358,6 +1363,8 @@ class OutsourceService:
         task = await self.task_repo.get_deleted_by_id(task_id, for_update=True)
         if not task:
             raise ValueError("外协任务不存在或未被删除")
+        if task.status in ("pending", "in_progress"):
+            await self._check_resume(task)
         await self.task_repo.restore(task)
         vname = await self._task_vendor_name(task)
         pname = await self._related_project_name(task.related_doc_id, task.related_doc_type)
@@ -1426,8 +1433,8 @@ class OutsourceService:
                     cancel_reason,
                 ).model_dump(mode="json"),
                 "revert": make_action_capability(
-                    status == "completed",
-                    "只有已完成的外协任务可以退回" if status != "completed" else None,
+                    status == "completed" and paid_amount <= 0,
+                    "只有已完成且未付款的外协任务可以退回" if status != "completed" or paid_amount > 0 else None,
                 ).model_dump(mode="json"),
             },
             "expected_at": t.expected_at.isoformat() if t.expected_at else None,
@@ -1457,14 +1464,18 @@ class OutsourceService:
 
     # ── Cancel Task (admin only) ──
 
+    async def _check_unpaid(self, task):
+        if self._to_decimal(task.paid_amount) > 0 or (await self.payment_repo.payment_totals(task.id))[0]:
+            raise ValueError("该外协任务已有付款，不能取消或退回")
+        await FinanceReconciliationService(self.db).assert_outsource_task_has_no_active_reconciliations(task.id)
+
     async def cancel_task(self, task_id: UUID) -> dict:
         task = await self.task_repo.get_by_id(task_id, for_update=True)
         if not task:
             raise ValueError("外协任务不存在")
         if task.status in ("completed", "settled", "cancelled"):
             raise ValueError(f"当前状态「{task.status}」不允许取消")
-        if Decimal(str(task.paid_amount or 0)) > 0:
-            raise ValueError("该外协任务已有付款，不能取消")
+        await self._check_unpaid(task)
         task.status = "cancelled"
         await self.db.flush()
         vname = await self._task_vendor_name(task)
@@ -1472,12 +1483,41 @@ class OutsourceService:
 
     # ── Revert Task (admin only: completed → in_progress) ──
 
+    async def _check_resume(self, task):
+        await self._validate_task_vendor(task.vendor_id, task.task_type)
+        if task.related_doc_type == "order":
+            from app.models.business_document import BusinessDocument
+            order = await self.db.scalar(select(BusinessDocument).where(
+                BusinessDocument.id == task.related_doc_id,
+                BusinessDocument.doc_type == "order",
+                BusinessDocument.deleted_at.is_(None),
+            ).with_for_update().execution_options(populate_existing=True))
+            if not order or order.status in {"cancelled", "completed", "closed", "settled"}:
+                raise ValueError("订单已失效或已完结，不能恢复外协作业")
+            if task.order_item_id:
+                await self._validate_order_item_link(order.id, "order", task.order_item_id,
+                                                     order=order, for_update=True)
+                if await self.db.scalar(select(OutsourceTask.id).where(
+                    OutsourceTask.order_item_id == task.order_item_id,
+                    OutsourceTask.id != task.id,
+                    OutsourceTask.task_type == task.task_type,
+                    OutsourceTask.source_task_id == task.source_task_id,
+                    OutsourceTask.deleted_at.is_(None),
+                    OutsourceTask.status.in_(("pending", "in_progress")),
+                ).limit(1)):
+                    raise ValueError("同一明细已有进行中的同类委托，请先核对")
+        await self._validate_source_task_link(task.related_doc_id, task.related_doc_type,
+                                              task.source_task_type, task.source_task_id,
+                                              resuming=True)
+
     async def revert_task(self, task_id: UUID) -> dict:
-        task = await self.task_repo.get_by_id(task_id)
+        task = await self.task_repo.get_by_id(task_id, for_update=True)
         if not task:
             raise ValueError("外协任务不存在")
         if task.status != "completed":
             raise ValueError(f"当前状态「{task.status}」不允许退回，仅已完成的任务可以退回")
+        await self._check_unpaid(task)
+        await self._check_resume(task)
         task.status = "in_progress"
         task.completed_at = None
         await self.db.flush()

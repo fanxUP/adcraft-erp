@@ -8,6 +8,9 @@
         <el-button text @click="$router.push('/contracts')">
           <el-icon><ArrowLeft /></el-icon> 返回
         </el-button>
+        <el-button v-if="contract?.contract_type === '框架合同' && contract.customer_id &&
+          auth.canAll(['contract:read','contract:update','order:create','order:read','order:view_price','order_item:view_price'])"
+          type="primary" @click="$router.push({name:'OrderCreate',query:{framework:contract.id}})">合同下建单</el-button>
         <el-button v-if="contract" type="primary" plain @click="openEditContract">编辑合同</el-button>
       </template>
     </PageHeader>
@@ -213,6 +216,8 @@
 </template>
 
 <script setup lang="ts">
+import { useAuthStore } from '@/stores/auth'
+const auth = useAuthStore()
 import { formatDate, addYears } from '@/utils/datetime'
 import { formatMoney } from '@/utils/format'
 import { ref, reactive, onMounted } from 'vue'

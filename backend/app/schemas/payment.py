@@ -107,6 +107,7 @@ class ContractOrderAllocationTarget(BaseModel):
 
 
 class ContractAllocationAdjustment(BaseModel):
+    payment_id: UUID | None = None
     expected_revision: str = Field(min_length=64, max_length=64)
     reason: str = Field(min_length=1, max_length=500)
     orders: list[ContractOrderAllocationTarget]

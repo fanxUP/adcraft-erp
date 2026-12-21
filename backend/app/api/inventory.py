@@ -5,7 +5,8 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.database import get_db
 from app.core.permissions import (
-    require_permission,
+    require_permission, require_all_permissions,
+    PERM_PRODUCTION_TASK_READ, PERM_PRODUCTION_TASK_CHANGE_STATUS,
     PERM_INVENTORY_READ,
     PERM_INVENTORY_CREATE,
     PERM_INVENTORY_UPDATE,
@@ -14,7 +15,7 @@ from app.core.permissions import (
 )
 from app.models.user import User
 from app.schemas.common import success, success_paginated, error
-from app.schemas.inventory import InventoryItemCreate, InventoryItemUpdate, StockRecordCreate
+from app.schemas.inventory import ProductionIssue, InventoryItemCreate, InventoryItemUpdate, StockRecordCreate
 from app.services.inventory_service import InventoryService
 from app.services.operation_log_service import log_operation, OBJ_INVENTORY, ACTION_STOCK_IN, ACTION_STOCK_OUT
 
@@ -122,3 +123,32 @@ async def stock_out(
         return success(record)
     except ValueError as e:
         return error(40001, str(e))
+
+
+@router.post("/production/{task_id}/issue")
+async def issue_materials(
+    task_id: UUID,
+    data: ProductionIssue,
+    request: Request,
+    db: AsyncSession = Depends(get_db),
+    current_user: User = Depends(require_all_permissions(
+        PERM_INVENTORY_READ, PERM_INVENTORY_STOCK_OUT,
+        PERM_PRODUCTION_TASK_READ, PERM_PRODUCTION_TASK_CHANGE_STATUS,
+    )),
+):
+    service = InventoryService(db)
+    try:
+        async with db.begin_nested():
+            records = await service.issue_production(task_id, data, current_user)
+            for row in records:
+                await log_operation(
+                    db, current_user.id, current_user.real_name or current_user.username,
+                    OBJ_INVENTORY, UUID(row["item_id"]), ACTION_STOCK_OUT,
+                    ip_address=request.client.host if request.client else None,
+                    after_data={"quantity": row["quantity"], "record_type": "out",
+                                "task_id": str(task_id), "order_item_id": str(data.order_item_id),
+                                "record_id": row["id"], "request_id": str(data.request_id)},
+                )
+        return success({"count": len(records)})
+    except ValueError as exc:
+        return error(40001, str(exc))

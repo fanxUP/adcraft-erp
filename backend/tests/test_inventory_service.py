@@ -216,3 +216,41 @@ async def test_stock_out_item_not_found(service, mock_repo):
             "item_id": str(SAMPLE_USER_ID),
             "quantity": 5.0,
         })
+
+
+@pytest.mark.asyncio
+async def test_production_issue_scope_and_retry(service, mock_repo):
+    from types import SimpleNamespace
+    from uuid import uuid4
+    from app.schemas.inventory import ProductionIssue
+
+    task_id, line_id, request_id = uuid4(), uuid4(), uuid4()
+    task = SimpleNamespace(status="in_progress", scope_status="active", production_no="PR-1")
+    order = SimpleNamespace(id=SAMPLE_ORDER_ID, doc_no="SO-1", status="in_production")
+    viewer = SimpleNamespace(id=SAMPLE_USER_ID)
+    data = ProductionIssue(request_id=request_id, order_item_id=line_id,
+                           materials=[{"item_id": uuid4(), "quantity": 2}])
+    source = MagicMock()
+    source.first.return_value = (task, order)
+    service.db.execute.return_value = source
+    service.db.get.return_value = None
+    service.db.scalar.return_value = None
+    service._item_name = AsyncMock(return_value="PVC")
+    mock_repo.get_by_id.return_value = make_mock_item(quantity=3)
+    mock_repo.create_record.return_value = make_mock_record()
+    option = dict(id=str(line_id), is_linked=True, can_select=False,
+                  stage="in_production", item_name="门头")
+    with patch("app.services.order_task_assignment_service.task_visibility_clause", return_value=True), \
+         patch("app.services.task_service.get_task_order_item_options", AsyncMock(return_value=[option])):
+        with pytest.raises(ValueError, match="可执行范围"):
+            await service.issue_production(task_id, data, viewer)
+        mock_repo.create_record.assert_not_awaited()
+        option["can_select"] = True
+        await service.issue_production(task_id, data, viewer)
+        payload = mock_repo.create_record.await_args.args[0]
+        assert payload["document_id"] == order.id and payload["id"] == request_id
+        assert payload["operator"] == viewer.id and mock_repo.get_by_id.return_value.quantity == 1
+        service.db.get.return_value = mock_repo.create_record.return_value
+        with pytest.raises(ValueError, match="已出库"):
+            await service.issue_production(task_id, data, viewer)
+        mock_repo.create_record.assert_awaited_once()

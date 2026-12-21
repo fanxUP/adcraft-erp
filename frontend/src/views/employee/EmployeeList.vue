@@ -139,7 +139,10 @@ import { useAuthStore } from '@/stores/auth'
 import HrSectionNav from '@/components/hr/HrSectionNav.vue'
 const auth = useAuthStore()
 
-import { ref, computed, onMounted } from "vue"
+import { ref, computed, onMounted, h } from "vue"
+import { useRouter } from 'vue-router'
+import { canAccessRoute } from '@/config/access'
+const router = useRouter()
 import { getEmployeeHandover, getEmployees, createEmployee, updateEmployee, deleteEmployee, getEmployeeAttachments, uploadEmployeeAttachment, deleteEmployeeAttachment, uploadEmployeeImage, type EmployeeResponse } from "@/api/employees"
 import type { AttachmentResponse } from "@/types/api"
 import { getRoles, type RoleItem } from "@/api/admin"
@@ -185,9 +188,22 @@ async function loadRoles(){if(!auth.can('system:super_admin'))return;try{roleOpt
 async function handleSave(){saving.value=true;try{const payload=getEmployeePayload();if(isEditing.value){if(form.value.employment_status==='resigned' && list.value.find(e=>e.id===editId.value)?.employment_status!=='resigned')await confirmHandover(editId.value);await updateEmployee(editId.value,payload);ElMessage.success("已更新");showDialog.value=false;await fetchData()}else{const r=await createEmployee(payload);const initialPassword=r.initial_password;isEditing.value=true;editId.value=r.id;form.value={...r,skills:r.skills||[],initial_password:""};ElMessage.success("员工已创建，登录账号已自动生成");if(initialPassword){await ElMessageBox.alert(`工号：${r.employee_no}\n一次性初始密码：${initialPassword}\n请立即记录并交给员工，关闭后将不再显示。`,"账号已自动创建",{confirmButtonText:"我已记录",closeOnClickModal:false})}await loadAttachments()}}finally{saving.value=false}}
 async function confirmHandover(id: string) {
   const result = await getEmployeeHandover(id)
-  const lines = result.tasks.map(t => `${t.task_type} ${t.task_no} · ${t.project_name}`)
-  lines.push(...result.unpaid_salaries.map(s => `${s.month} 工资待付 ¥${s.remaining_amount.toFixed(2)}`))
-  await ElMessageBox.confirm((lines.length ? lines.join('；') : '当前未发现待交接任务') + '。确认后账号将停用，历史业务保留，请另行完成任务交接。', '离职 / 删除前交接提示', { type: 'warning', confirmButtonText: '确认办理' })
+  const lines = result.tasks.map(task => {
+    const label = [task.task_type, task.task_no, task.project_name].filter(Boolean).join(' · ')
+    const target = router.resolve(task.url)
+    const readable = target.name && canAccessRoute(target.name, auth.roles, [], auth.permissions)
+    return h('li', readable
+      ? [h('a', { href: target.href, target: '_blank', rel: 'noopener', style: 'color:var(--el-color-primary)' }, label)]
+      : label)
+  })
+  for (const salary of result.unpaid_salaries) {
+    lines.push(h('li', salary.month + ' 工资待付 ¥' + salary.remaining_amount.toFixed(2)))
+  }
+  await ElMessageBox.confirm(h('div', [
+    lines.length ? h('ul', { style: 'max-height:40vh;overflow:auto;padding-left:18px' }, lines)
+      : h('p', '当前未发现待交接任务'),
+    h('p', '可点击有权限的任务，在新窗口办理交接。确认后账号将停用，历史业务保留，未完成任务不会自动转交。'),
+  ]), '离职 / 删除前交接提示', { type: 'warning', confirmButtonText: '确认办理' })
 }
 async function handleDelete(r:EmployeeResponse){await confirmHandover(r.id);await deleteEmployee(r.id);ElMessage.success("已删除");await fetchData()}
 async function handleUploadAttachment(options: UploadRequestOptions){try{await uploadEmployeeAttachment(editId.value,options.file,attCategory.value);ElMessage.success("上传成功");await loadAttachments()}catch{ElMessage.error("上传失败")}}

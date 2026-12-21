@@ -30,8 +30,11 @@
 
     <div class="allocation-heading">
       <strong>作业分配</strong>
-      <el-button v-if="!fixedLedgerId" size="small" @click="addLine">添加作业</el-button>
+      <span v-if="mode === 'existing' && selectedSource">可用 ¥{{ money(selectedSource.available_amount) }} · 已分配 ¥{{ totalAllocationAmount }} · 剩余 ¥{{ money(remainingCents / 100) }}</span>
+      <el-button v-if="!fixedLedgerId && moreLedgers" size="small" :loading="sourceLoading" @click="nextPage">加载更多作业</el-button>
+      <el-button v-if="!fixedLedgerId" size="small" :disabled="allocations.length >= 50" @click="addLine()">添加作业</el-button>
     </div>
+    <el-alert v-if="allocationError" type="warning" :title="allocationError" :closable="false" />
     <el-table :data="allocations" row-key="key" border size="small">
       <el-table-column label="作业台账" min-width="280">
         <template #default="{ row }">
@@ -81,6 +84,7 @@
 import { computed, ref, watch } from 'vue'
 import { ElMessage } from 'element-plus'
 import { getCompanyAccountOptions, type CompanyAccount } from '@/api/companyAccounts'
+import { newRequestId } from '@/utils/requestId'
 import { businessToday } from '@/utils/datetime'
 import {
   createAerialReceiptMatch, createNewAerialReceipt, getAerialLedger, getAerialLedgerSettlements, getAerialLedgers,
@@ -112,14 +116,30 @@ const fixedBankEntryId = computed(() => props.bankEntryId || '')
 const fixedLedgerId = computed(() => props.ledgerId || '')
 const activeAccounts = computed(() => accounts.value.filter(account => account.is_active))
 const totalAllocationAmount = computed(() => allocations.value.reduce((sum, item) => sum + (Number(item.amount) || 0), 0).toFixed(2))
-const canPreview = computed(() => allocations.value.length > 0 && allocations.value.every(item => item.ledger_id && Number(item.amount) > 0) && (mode.value === 'existing' ? !!selectedBankEntryId.value : !!newReceipt.value.account_id && !!newReceipt.value.entry_date && Number(totalAllocationAmount.value) > 0))
+const moreLedgers = ref(false)
+let page = 0
+let generation = 0
+const selectedSource = computed(() => sources.value.find(row => row.id === selectedBankEntryId.value))
+const remainingCents = computed(() => Math.round(Number(selectedSource.value?.available_amount || 0)*100) - Math.round(Number(totalAllocationAmount.value)*100))
+const allocationError = computed(() => {
+  if (mode.value === 'existing' && selectedBankEntryId.value && !sourcesLoading.value) {
+    if (!selectedSource.value) return '该流水已占用或没有可用余额，请核对收款记录'
+    if (remainingCents.value < 0) return '超出可用余额 ¥'+ money(-remainingCents.value / 100)
+  }
+  const ids = allocations.value.map(row => row.ledger_id).filter(Boolean)
+  if (ids.length !== new Set(ids).size) return '同一作业只能分配一次'
+  if (allocations.value.some(row => row.amount && !/^\d+(\.\d{1,2})?$/.test(row.amount))) return '分配金额最多保留两位小数'
+  return ''
+})
+const canPreview = computed(() => !allocationError.value && allocations.value.length > 0 && allocations.value.every(item => item.ledger_id && Number(item.amount) > 0) && (mode.value === 'existing' ? !!selectedBankEntryId.value : !!newReceipt.value.account_id && !!newReceipt.value.entry_date && Number(totalAllocationAmount.value) > 0))
 
 function money(value: number | string | null | undefined) { return Number(value || 0).toFixed(2) }
 function sourceLabel(source: AerialReceiptSource) {
   return `${source.entry_date} · ${source.counterparty_name || '对方户名未填'} · ${source.category || '无分类'} · 可用 ¥${money(source.available_amount)}`
 }
 function resetPreview() { preview.value = null }
-function markDirty() { resetPreview(); requestId = '' }
+let revision = 0
+function markDirty() { revision++; resetPreview(); requestId = '' }
 function onModeChange() {
   markDirty()
   selectedBankEntryId.value = ''
@@ -146,6 +166,21 @@ async function loadSources() {
   finally { sourcesLoading.value = false }
 }
 
+async function nextPage() {
+  const current = generation
+  sourceLoading.value = true
+  try {
+    const result = await getAerialLedgers({ page: page+1, page_size: 100 })
+    if (current !== generation) return
+    page++
+    moreLedgers.value = page*100 < result.total
+    const known = new Set(ledgers.value.map(row => row.id))
+    ledgers.value.push(...result.items.filter(row => !known.has(row.id) && row.unpaid_amount > 0 &&
+      !['free','included_in_order'].includes(row.payment_status)))
+  } catch (error) { ElMessage.error(getErrorMessage(error, '加载高空作业台账失败')) }
+  finally { if (current === generation) sourceLoading.value = false }
+}
+
 async function loadLedgers() {
   sourceLoading.value = true
   try {
@@ -155,10 +190,11 @@ async function loadLedgers() {
       allocations.value = [{ key: ++keySeq, ledger_id: ledger.id, settlement_id: '', amount: String(ledger.unpaid_amount || '') }]
       await loadSettlements(ledger.id)
     } else {
-      const result = await getAerialLedgers({ page: 1, page_size: 100 })
-      ledgers.value = (result.items || []).filter(ledger => ledger.unpaid_amount > 0 && !['free', 'included_in_order'].includes(ledger.payment_status))
-      allocations.value = []
+      page = 0
+      moreLedgers.value = true
+      ledgers.value = []
       addLine()
+      await nextPage()
     }
   } catch (error) { ElMessage.error(getErrorMessage(error, '加载高空作业台账失败')) }
   finally { sourceLoading.value = false }
@@ -178,7 +214,9 @@ async function onLedgerChange(row: { ledger_id: string; settlement_id: string; a
 }
 
 async function load() {
-  preview.value = null
+  generation++
+  sources.value = []
+  markDirty()
   reason.value = '按银行收款凭证核销高空车作业'
   mode.value = props.allowRegisterNew && !fixedBankEntryId.value ? 'new' : 'existing'
   requestId = ''
@@ -190,21 +228,23 @@ async function load() {
 
 async function doPreview() {
   if (!canPreview.value) return ElMessage.warning(mode.value === 'new' ? '请选择收款账户、作业，并填写有效分配金额' : '请选择银行流水和作业，并填写分配金额')
+  const version = revision
   previewLoading.value = true
   try {
     const payload = allocations.value.map(item => ({ ledger_id: item.ledger_id, amount: item.amount }))
-    preview.value = mode.value === 'new'
+    const result = mode.value === 'new'
       ? await previewNewAerialReceipt({ account_id: newReceipt.value.account_id, entry_date: newReceipt.value.entry_date, amount: totalAllocationAmount.value, allocations: payload })
       : await previewAerialReceiptMatch({ bank_entry_id: selectedBankEntryId.value, allocations: allocations.value.map(item => ({ ledger_id: item.ledger_id, amount: item.amount, settlement_id: item.settlement_id || undefined })) })
+    if (version === revision) preview.value = result
   } catch (error) { ElMessage.error(getErrorMessage(error, '预览失败')) }
   finally { previewLoading.value = false }
 }
 
 async function save() {
-  if (!preview.value) return
+  if (!preview.value || !canPreview.value || saving.value) return
   saving.value = true
   try {
-    requestId ||= crypto.randomUUID()
+    requestId ||= newRequestId()
     if (mode.value === 'new') {
       await createNewAerialReceipt({
         account_id: newReceipt.value.account_id, entry_date: newReceipt.value.entry_date,

@@ -356,3 +356,22 @@ async def test_adjust_rejects_stale_revision_without_writing(monkeypatch):
         )
 
     assert db.flush.await_count == 0
+
+
+@pytest.mark.asyncio
+async def test_adjust_single_receipt_locks_other_receipts(monkeypatch):
+    state, first, second = make_state()
+    updated = make_updated_state(state, first, second)
+    service, db, _ = make_service(monkeypatch, [state, state, updated])
+    target, other = state["receipts"]
+    plan = await service.get_plan(state["contract"].id, target["payment_id"])
+    assert plan["revision"] != state["revision"]
+    assert len(plan["payments"]) == 1
+    await service.adjust(state["contract"].id, {
+        "payment_id": target["payment_id"], "expected_revision": plan["revision"],
+        "reason": "单笔核销", "contract_unallocated_amount": Decimal("0"),
+        "orders": [{"order_id": first, "paid_amount": Decimal("35")},
+                   {"order_id": second, "paid_amount": Decimal("75")}],
+    }, uuid4())
+    assert [(a.document_id, a.allocated_amount) for a in other["payment"].allocations] == [(second, 50)]
+    assert sorted(a.allocated_amount for a in target["payment"].allocations) == [-25, 25, 60]

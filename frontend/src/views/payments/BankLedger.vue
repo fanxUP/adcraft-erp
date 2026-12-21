@@ -922,8 +922,8 @@ function openEntry(account: CompanyAccount) {
 }
 
 const returnToReceivables = ref(false)
-function openReceivables(entryId: string) {
-  void router.push({ name: 'ReceivablesView', query: { section: 'payments', bank_entry_id: entryId } })
+function openReceivables(entryId: string, associate = false) {
+  void router.push({ name: 'ReceivablesView', query: { section: 'payments', bank_entry_id: entryId, ...(associate ? { action: 'associate' } : {}) } })
 }
 
 async function cancelReceiptAssociation(entryId: string) {
@@ -1186,7 +1186,7 @@ async function submitEntry() {
       ElMessage.success(isMainIncome ? '收入已登记，可在应收管理关联合同' : '台账流水已登记')
       if (isMainIncome && returnToReceivables.value && auth.can('payment:read')) {
         entryDialogVisible.value = false
-        openReceivables(row.id)
+        openReceivables(row.id, true)
         return
       }
     }

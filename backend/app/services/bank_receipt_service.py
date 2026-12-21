@@ -8,6 +8,7 @@ from uuid import UUID
 from sqlalchemy import and_, case, exists, func, or_, select
 from sqlalchemy.orm import aliased
 
+from app.models.aerial import AerialReceiptMatch
 from app.models.bank_ledger import MAIN_BUSINESS_INCOME, BankLedgerEntry
 from app.models.business_document import BusinessDocument
 from app.models.company_account import CompanyAccount
@@ -49,6 +50,13 @@ class BankReceiptService:
             or_(has_refund, has_credit_transfer),
         ).correlate(BankLedgerEntry))
 
+    @staticmethod
+    def _aerial_used(entry_id):
+        return exists(select(AerialReceiptMatch.id).where(
+            AerialReceiptMatch.bank_entry_id == entry_id,
+            AerialReceiptMatch.status == "active",
+        ).correlate(BankLedgerEntry))
+
     async def list_entries(
         self, page: int, page_size: int, *, account_id=None, status=None,
         start_date=None, end_date=None, keyword=None, contract_id=None,
@@ -65,7 +73,7 @@ class BankReceiptService:
             .correlate(Payment)
             .scalar_subquery()
         )
-        requires_review = self._requires_review(BankLedgerEntry.id)
+        requires_review = or_(self._requires_review(BankLedgerEntry.id), self._aerial_used(BankLedgerEntry.id))
         status_column = case(
             (Payment.id.is_not(None), "linked"), (requires_review, "review"), else_="unlinked"
         )
@@ -159,6 +167,8 @@ class BankReceiptService:
             raise ValueError("流水的金额或日期已变更，请刷新后重新关联")
         if await self._active_payment_id(entry.id):
             raise ValueError("该流水已经关联，请刷新收款记录")
+        if await self.db.scalar(select(self._aerial_used(entry.id))):
+            raise ValueError("该流水已分配给高空作业，不能再整笔关联合同")
         if await self.db.scalar(select(self._requires_review(entry.id))):
             raise ValueError("该流水的历史收款涉及退款或预收转分配，请先核对再处理")
         contract = await self.db.get(Contract, contract_id)

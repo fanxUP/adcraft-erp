@@ -121,6 +121,10 @@ async def test_split_existing_cash_across_jobs_and_reverse_without_touching_cash
             ids["entry"], allocations, request_id=request_id, version=preview["version"], reason="按银行回款凭证分配",
         )
         assert repeated["idempotent"]
+        from app.services.bank_receipt_service import BankReceiptService
+        with pytest.raises(ValueError, match="高空作业"):
+            await BankReceiptService(db).link(ids["entry"], uuid4(), None,
+                expected_amount=Decimal("2000.00"), expected_date=date(2026, 12, 18), created_by=ids["actor"])
         rows = (await db.execute(select(AerialDailyLedger).where(AerialDailyLedger.id.in_(ids["ledgers"])))).scalars().all()
         rows_by_id = {row.id: row for row in rows}
         assert [rows_by_id[key].received_amount for key in ids["ledgers"]] == [800, 700, 500]
@@ -129,6 +133,14 @@ async def test_split_existing_cash_across_jobs_and_reverse_without_touching_cash
         assert bank_entry.amount == Decimal("2000.00")
         assert await db.scalar(select(func.count()).select_from(BankLedgerEntry).where(BankLedgerEntry.entry_type == "manual")) == 1
         third = result["matches"][2]
+        target = await db.get(AerialDailyLedger, ids["ledgers"][2])
+        original = target.received_amount
+        target.received_amount = Decimal("0")
+        await db.flush()
+        with pytest.raises(ValueError, match="有效结算合计"):
+            await service.reverse(UUID(third["id"]), reason="核对异常实收")
+        target.received_amount = original
+        await db.flush()
         reversed_match = await service.reverse(UUID(third["id"]), reason="核对后撤销第三项分配")
         assert reversed_match["match"]["status"] == "reversed"
         assert await db.scalar(select(AerialLedgerSettlement.amount).where(

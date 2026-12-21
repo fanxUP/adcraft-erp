@@ -10,6 +10,11 @@
         <el-button :loading="loading" @click="refresh">刷新</el-button>
       </div>
     </div>
+    <aside v-if="reviews.length" class="reviews" aria-label="本页待复核任务">
+      <strong>本页待复核 · {{ reviews.length }}</strong>
+      <el-button v-for="task in reviews" :key="task.task_type + task.id" type="warning" plain size="small"
+        @click="openTask(task, true)">{{ task.task_no }} · {{ task.project_name }} · 核对变更</el-button>
+    </aside>
     <el-empty v-if="!visibleColumns.length" description="当前账号暂无可查看的项目数据" />
     <div class="board">
       <section v-for="col in visibleColumns" :key="col.key" class="board-column" :aria-label="col.label" :aria-busy="col.loading">
@@ -63,6 +68,8 @@ const visibleColumns = computed(() => columns.filter(col => {
 const hasTaskColumns = computed(() => visibleColumns.value.some(col => !['queue', 'completed'].includes(col.key)))
 const loading = computed(() => visibleColumns.value.some(col => col.loading))
 const loadedTasks = computed(() => visibleColumns.value.filter(col => !col.error).flatMap(col => col.tasks))
+const reviews = computed(() => loadedTasks.value.filter(task =>
+  task.review_required && auth.can(task.task_type + '_task:change_status')))
 const visibleOrderCount = computed(() => new Set(visibleColumns.value.filter(col => !col.error).flatMap(col => [
   ...col.orders.map(order => order.id), ...col.tasks.map(task => task.document_id), ...col.projects.map(project => project.project_id),
 ])).size)
@@ -90,9 +97,9 @@ async function loadColumn(col: BoardColumn) {
 }
 async function refresh() { await Promise.all(visibleColumns.value.map(loadColumn)) }
 function changePage(col: BoardColumn, page: number) { col.page = page; void loadColumn(col) }
-function openTask(task: TaskQueueItem) {
+function openTask(task: TaskQueueItem, review = false) {
   const paths = { design: 'design-tasks', production: 'production-tasks', installation: 'installation-tasks' }
-  void router.push(`/${paths[task.task_type]}/${task.id}`)
+  void router.push({ path: `/${paths[task.task_type]}/${task.id}`, query: review ? { action: 'review' } : {} })
 }
 function focusRefresh() { if (document.visibilityState === 'visible' && !loading.value) void refresh() }
 function pageShow(event: PageTransitionEvent) { if (event.persisted) focusRefresh() }
@@ -119,6 +126,8 @@ onBeforeUnmount(() => {
 </script>
 
 <style scoped>
+.reviews { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; margin: 0 0 16px; }
+.reviews .el-button { margin: 0; max-width: 100%; white-space: normal; height: auto; }
 .board-toolbar, .board-actions { display: flex; align-items: center; justify-content: space-between; gap: 16px; }
 .board-toolbar { margin-bottom: 12px; color: var(--ad-text-secondary); font-size: 13px; flex-wrap: wrap; }
 .board-hint { margin: 0 0 6px; }

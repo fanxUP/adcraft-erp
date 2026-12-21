@@ -438,6 +438,7 @@ async def cancel_task(
 async def revert_task(
     task_id: str,
     request: Request,
+    reason: str | None = Body(None, embed=True, max_length=500),
     db: AsyncSession = Depends(get_db),
     current_user: User = Depends(require_all_permissions(PERM_OUTSOURCE_CENTER_READ, PERM_OUTSOURCE_TASK_CHANGE_STATUS)),
 ):
@@ -449,7 +450,7 @@ async def revert_task(
         await log_operation(db, current_user.id, current_user.real_name or current_user.username,
                             OBJ_OUTSOURCE_TASK, tid, ACTION_STATUS_CHANGE,
                             ip_address=request.client.host if request.client else None,
-                            after_data={"status": "in_progress"})
+                            after_data={"status": "in_progress", "reason": (reason or "").strip()})
         return success(task)
     except ValueError as e:
         return error(40401, str(e))
@@ -508,7 +509,7 @@ async def restore_task(
         await log_operation(db, current_user.id, current_user.real_name or current_user.username,
                             OBJ_OUTSOURCE_TASK, tid, "restore",
                             ip_address=request.client.host if request.client else None,
-                            after_data={"status": "cancelled"})
+                            after_data={"status": task["status"]})
         return success(task)
     except ValueError as e:
         return error(40401, str(e))

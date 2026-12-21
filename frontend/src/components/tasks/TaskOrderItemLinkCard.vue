@@ -189,6 +189,9 @@
             </span>
             <span class="item-table-cell item-table-name" data-label="项目内容" role="cell">
               <strong>{{ item.item_name }}</strong>
+              <el-button v-if="canIssue && item.is_linked && item.can_select && item.stage === 'in_production'"
+                size="small" plain type="primary" :disabled="changing || item.outsource_blocked || reviewRequired"
+                @click.stop="issueItem = item">领料</el-button>
               <small class="item-table-product">{{ item.material_process || '—' }}</small>
             </span>
             <span class="item-table-cell item-table-spec" data-label="规格" role="cell">
@@ -336,6 +339,8 @@
     @close-send="outsourceSendItem = null" @close-records="outsourceRecordsTarget = null"
     @saving="outsourceSaving = $event" @changed="handleOutsourceChanged"
   />
+  <ProductionIssueDialog v-if="issueItem && canIssue" :key="taskId + issueItem.id"
+    :task-id="taskId" :item-id="issueItem.id" :item-name="issueItem.item_name" @close="issueItem = null" />
 </template>
 
 <script setup lang="ts">
@@ -361,6 +366,7 @@ import { getOutsourceOrderItemsSummary } from '@/api/outsource'
 import { formatApiError } from '@/api/requestContract'
 import { StatusTag } from '@/components/ui'
 import ProgressBar from '@/components/ui/ProgressBar.vue'
+import ProductionIssueDialog from './ProductionIssueDialog.vue'
 import TaskCompletionAttachmentDialog from '@/components/tasks/TaskCompletionAttachmentDialog.vue'
 import TaskOutsourceDialogs from '@/components/outsource/TaskOutsourceDialogs.vue'
 import { useAuthStore } from '@/stores/auth'
@@ -380,6 +386,7 @@ const props = withDefaults(defineProps<{
   projectName?: string
   currentItemId?: string | null
   currentItemIds?: string[] | null
+  reviewRequired?: boolean
   currentStatus: string
   workflow: Record<string, string[]>
   refreshKey?: string | number | null
@@ -403,6 +410,11 @@ const emit = defineEmits<{
 }>()
 
 const items = ref<TaskOrderItemOption[]>([])
+const issueItem = ref<TaskOrderItemOption | null>(null)
+const canIssue = computed(() => props.taskType === 'production'
+  && ['pending', 'in_progress', 'rework'].includes(props.currentStatus)
+  && authStore.canAll(['production_task:read', 'production_task:change_status', 'inventory:read', 'inventory:stock_out']))
+watch(() => props.taskId, () => { issueItem.value = null })
 const selectedItemIds = ref<string[]>([])
 const loadingItems = ref(false)
 let itemsRequestVersion = 0

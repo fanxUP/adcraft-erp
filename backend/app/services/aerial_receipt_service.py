@@ -21,6 +21,7 @@ from app.models.company_account import CompanyAccount
 from app.models.payment import Payment
 from app.services.aerial_service import AerialService
 from app.services.bank_ledger_service import BankLedgerService
+from app.services.bank_receipt_service import BankReceiptService
 
 CENT = Decimal("0.01")
 ZERO = Decimal("0.00")
@@ -68,6 +69,9 @@ class AerialReceiptService:
             .where(
                 BankLedgerEntry.entry_type == "manual",
                 BankLedgerEntry.direction == "income",
+                ~BankReceiptService._requires_review(BankLedgerEntry.id),
+                ~select(Payment.id).where(Payment.bank_ledger_entry_id == BankLedgerEntry.id,
+                                          Payment.active(), Payment.record_type == "receipt").exists(),
             )
         )
         if date_from:
@@ -124,6 +128,30 @@ class AerialReceiptService:
             )
         return results
 
+    async def _check_receipts(self, ledgers):
+        settlement = AerialLedgerSettlement
+        totals = dict((await self.db.execute(
+            select(settlement.ledger_id, func.sum(settlement.amount))
+            .where(settlement.ledger_id.in_(ledgers), settlement.is_voided.is_(False))
+            .group_by(settlement.ledger_id)
+        )).all())
+        for key, ledger in ledgers.items():
+            received = self._money(ledger.received_amount)
+            if received < ZERO or received < self._money(totals.get(key, ZERO)):
+                raise ValueError("作业实收小于有效结算合计，请先核对")
+
+    async def _check_match_source(self, entry, ledger, match, settlement):
+        if (entry.entry_type != "manual" or entry.direction != "income"
+                or match.bank_entry_id != entry.id or match.ledger_id != ledger.id
+                or settlement.ledger_id != ledger.id or settlement.id != match.settlement_id
+                or settlement.is_voided or self._money(match.amount) <= ZERO):
+            raise ValueError("收款流水、作业与结算来源不一致，请先核对")
+        used = await self.db.scalar(select(func.sum(AerialReceiptMatch.amount)).where(
+            AerialReceiptMatch.bank_entry_id == entry.id, MATCH_ACTIVE))
+        if self._money(used) > self._money(entry.amount):
+            raise ValueError("累计分配已超过银行实收，请先核对")
+        await self._check_receipts({ledger.id: ledger})
+
     async def _build_preview(self, bank_entry_id: UUID, allocations: list[dict], *, lock=False) -> dict:
         statement = select(BankLedgerEntry).where(
             BankLedgerEntry.id == bank_entry_id,
@@ -158,6 +186,7 @@ class AerialReceiptService:
         if set(ledgers) != seen_ledgers:
             raise ValueError("部分高空作业台账不存在")
 
+        await self._check_receipts(ledgers)
         settlement_ids = {line["settlement_id"] for line in normalized if line["settlement_id"]}
         settlements = {}
         if settlement_ids:
@@ -252,6 +281,8 @@ class AerialReceiptService:
                 Payment.active(),
             ).limit(1)
         )
+        if payment or await self.db.scalar(select(BankReceiptService._requires_review(entry.id))):
+            raise ValueError("流水已用于普通收款或存在待核对的历史分配，不能重复核销")
         snapshot = {
             "entry_id": str(entry.id),
             "entry_amount": str(self._money(entry.amount)),
@@ -524,7 +555,7 @@ class AerialReceiptService:
         if lock:
             entry_query = entry_query.with_for_update()
             ledger_query = ledger_query.with_for_update()
-            match_query = match_query.with_for_update()
+            match_query = match_query.with_for_update().execution_options(populate_existing=True)
             settlement_query = settlement_query.with_for_update()
         original_entry = await self.db.scalar(entry_query)
         ledger = await self.db.scalar(ledger_query)
@@ -541,6 +572,7 @@ class AerialReceiptService:
             or settlement.is_voided
         ):
             raise ValueError("原收款或结算已失效，无法登记退款")
+        await self._check_match_source(original_entry, ledger, match, settlement)
         refunded = self._money(
             await self.db.scalar(
                 select(func.coalesce(func.sum(AerialReceiptRefund.amount), 0)).where(
@@ -570,6 +602,8 @@ class AerialReceiptService:
         )
         match_remaining = self._money(match.amount) - refunded
         settlement_available = self._money(settlement.amount) - other_net
+        if other_net < ZERO or match_remaining > settlement_available:
+            raise ValueError("匹配净额超过有效结算，请先核对")
         available = min(match_remaining, settlement_available)
         if amount > available:
             raise ValueError(f"该收款最多可退款 {available:.2f} 元")
@@ -912,7 +946,7 @@ class AerialReceiptService:
             select(AerialDailyLedger).where(AerialDailyLedger.id == initial.ledger_id).with_for_update()
         )
         row = await self.db.scalar(
-            select(AerialReceiptMatch).where(AerialReceiptMatch.id == match_id).with_for_update()
+            select(AerialReceiptMatch).where(AerialReceiptMatch.id == match_id).with_for_update().execution_options(populate_existing=True)
         )
         if row.status == "reversed":
             if row.reversal_reason == reason:
@@ -935,7 +969,12 @@ class AerialReceiptService:
         )
         if settlement is None:
             raise ValueError("结算明细已不存在，无法安全撤销")
+        await self._check_match_source(entry, ledger, row, settlement)
+        if self._money(row.amount) > self._money(settlement.amount):
+            raise ValueError("匹配金额超过结算，请先核对")
         if row.mode == "created_settlement":
+            if self._money(row.amount) != self._money(settlement.amount):
+                raise ValueError("原匹配与结算金额不一致，不能整笔撤销")
             other_active = await self.db.scalar(
                 select(AerialReceiptMatch.id).where(
                     AerialReceiptMatch.settlement_id == settlement.id,

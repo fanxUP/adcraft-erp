@@ -8,6 +8,7 @@
           </template>
           <div class="activity-panel">
             <div class="activity-toolbar">
+              <slot v-if="kind === 'change' && !loading && !error" name="review" />
               <el-radio-group v-model="kind" aria-label="记录分类" @change="changeFilter">
                 <el-radio-button value="all">全部</el-radio-button>
                 <el-radio-button value="change">订单变更</el-radio-button>

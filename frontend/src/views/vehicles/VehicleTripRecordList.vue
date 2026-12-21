@@ -47,17 +47,17 @@
       </el-table-column>
       <el-table-column prop="start_mileage" label="出车里程" width="100">
         <template #default="{ row }">
-          {{ row.start_mileage ? `${row.start_mileage} km` : '-' }}
+          {{ row.start_mileage != null ? `${row.start_mileage} km` : '-' }}
         </template>
       </el-table-column>
       <el-table-column prop="end_mileage" label="收车里程" width="100">
         <template #default="{ row }">
-          {{ row.end_mileage ? `${row.end_mileage} km` : '-' }}
+          {{ row.end_mileage != null ? `${row.end_mileage} km` : '-' }}
         </template>
       </el-table-column>
       <el-table-column prop="actual_distance_km" label="实际公里" width="100">
         <template #default="{ row }">
-          {{ row.actual_distance_km ? `${row.actual_distance_km} km` : '-' }}
+          {{ row.actual_distance_km != null ? `${row.actual_distance_km} km` : '-' }}
         </template>
       </el-table-column>
       <el-table-column prop="status" label="状态" width="100">
@@ -68,10 +68,10 @@
       <el-table-column label="操作" width="200" fixed="right">
         <template #default="{ row }">
           <el-button size="small" @click="handleViewTrip(row)" type="primary">查看</el-button>
-          <el-button v-if="row.status === 'assigned'" size="small" @click="handleStartTrip(row)">出车</el-button>
-          <el-button v-if="row.status === 'started'" size="small" @click="handleArriveTrip(row)">到达</el-button>
-          <el-button v-if="row.status === 'arrived'" size="small" @click="handleFinishTrip(row)">完工</el-button>
-          <el-button v-if="['completed', 'arrived', 'started'].includes(row.status)" size="small" @click="handleReturnTrip(row)">收车</el-button>
+          <el-button v-if="canOperate && row.status === 'assigned'" size="small" @click="handleStartTrip(row)">出车</el-button>
+          <el-button v-if="canOperate && row.status === 'started'" size="small" @click="handleArriveTrip(row)">到达</el-button>
+          <el-button v-if="canOperate && row.status === 'arrived'" size="small" @click="handleFinishTrip(row)">完工</el-button>
+          <el-button v-if="canOperate && ['completed', 'arrived', 'started'].includes(row.status)" size="small" @click="handleReturnTrip(row)">收车</el-button>
         </template>
       </el-table-column>
       </el-table>
@@ -106,13 +106,17 @@
         <el-form-item label="出车里程(km)">
           <el-input-number v-model="startForm.start_mileage" :min="0" :precision="1" style="width: 100%" />
         </el-form-item>
+        <el-form-item label="车辆检查" required>
+          <div>{{ currentDispatch?.plate_number }} · {{ currentDispatch?.driver_name || '未指定司机' }}</div>
+          <el-checkbox v-model="checked">已核对司机、准驾车型、制动、轮胎和灯光</el-checkbox>
+        </el-form-item>
         <el-form-item label="出车备注">
           <el-input v-model="startForm.start_remark" type="textarea" :rows="2" />
         </el-form-item>
       </el-form>
       <template #footer>
         <el-button @click="startDialogVisible = false">取消</el-button>
-        <el-button :loading="submitting" @click="submitStart" type="primary">确认出车</el-button>
+        <el-button :loading="submitting" :disabled="!checked" @click="submitStart" type="primary">确认出车</el-button>
       </template>
     </el-dialog>
 
@@ -136,7 +140,7 @@
           <el-input :model-value="currentDispatch?.dispatch_no" disabled />
         </el-form-item>
         <el-form-item label="出车里程">
-          <el-input :model-value="currentDispatch?.start_mileage ? `${currentDispatch.start_mileage} km` : '-'" disabled />
+          <el-input :model-value="currentDispatch?.start_mileage != null ? `${currentDispatch.start_mileage} km` : '-'" disabled />
         </el-form-item>
         <el-form-item label="收车时间">
           <el-date-picker v-model="returnForm.return_time" type="datetime" placeholder="选择收车时间" style="width: 100%" />
@@ -153,13 +157,17 @@
         <el-form-item v-if="returnForm.abnormal_flag" label="异常摘要">
           <el-input v-model="returnForm.abnormal_description" type="textarea" :rows="2" placeholder="请描述车辆异常情况" />
         </el-form-item>
+        <el-form-item label="车辆检查" required>
+          <div>{{ currentDispatch?.plate_number }} · {{ currentDispatch?.driver_name || '未指定司机' }}</div>
+          <el-checkbox v-model="checked">已核对车况、随车物品并记录异常</el-checkbox>
+        </el-form-item>
         <el-form-item label="收车备注">
           <el-input v-model="returnForm.return_remark" type="textarea" :rows="2" />
         </el-form-item>
       </el-form>
       <template #footer>
         <el-button @click="returnDialogVisible = false">取消</el-button>
-        <el-button :loading="submitting" @click="submitReturn" type="primary">确认收车</el-button>
+        <el-button :loading="submitting" :disabled="!checked" @click="submitReturn" type="primary">确认收车</el-button>
       </template>
     </el-dialog>
 
@@ -172,9 +180,9 @@
         <el-descriptions-item label="司机">{{ detailData?.driver_name || '-' }}</el-descriptions-item>
         <el-descriptions-item label="出车时间">{{ detailData?.start_time ? formatTime(detailData.start_time) : '-' }}</el-descriptions-item>
         <el-descriptions-item label="收车时间">{{ detailData?.return_time ? formatTime(detailData.return_time) : '-' }}</el-descriptions-item>
-        <el-descriptions-item label="出车里程">{{ detailData?.start_mileage ? `${detailData.start_mileage} km` : '-' }}</el-descriptions-item>
-        <el-descriptions-item label="收车里程">{{ detailData?.end_mileage ? `${detailData.end_mileage} km` : '-' }}</el-descriptions-item>
-        <el-descriptions-item label="实际公里">{{ detailData?.distance_km ? `${detailData.distance_km} km` : '-' }}</el-descriptions-item>
+        <el-descriptions-item label="出车里程">{{ detailData?.start_mileage != null ? `${detailData.start_mileage} km` : '-' }}</el-descriptions-item>
+        <el-descriptions-item label="收车里程">{{ detailData?.end_mileage != null ? `${detailData.end_mileage} km` : '-' }}</el-descriptions-item>
+        <el-descriptions-item label="实际公里">{{ detailData?.distance_km != null ? `${detailData.distance_km} km` : '-' }}</el-descriptions-item>
         <el-descriptions-item label="状态">
           <el-tag :type="statusTagType(detailData?.status)">{{ statusLabel(detailData?.status) }}</el-tag>
         </el-descriptions-item>
@@ -196,9 +204,18 @@
 <script setup lang="ts">
 import { computed, ref, onMounted } from 'vue'
 import { ElMessage, ElMessageBox } from 'element-plus'
+import { useAuthStore } from '@/stores/auth'
 import { get, post } from '@/api'
 import type { PaginatedData } from '@/types/api'
 import { AppPage, DataTableShell, PageHeader, PageToolbar, StatePanel } from '@/components/ui'
+
+const auth = useAuthStore()
+const canOperate = computed(() => auth.can('vehicle:update'))
+const checked = ref(false)
+
+function tripCheck(row: DispatchItem) {
+  return { expected_vehicle_id: row.vehicle_id, expected_driver_id: row.driver_id, checked: checked.value }
+}
 
 // Types
 interface DispatchItem {
@@ -352,6 +369,7 @@ function formatTime(iso: string): string {
 // Actions
 function handleStartTrip(row: DispatchItem) {
   currentDispatch.value = row
+  checked.value = false
   startForm.value = { start_time: '', start_mileage: null, start_remark: '' }
   startDialogVisible.value = true
 }
@@ -376,6 +394,7 @@ function handleFinishTrip(row: DispatchItem) {
 
 function handleReturnTrip(row: DispatchItem) {
   currentDispatch.value = row
+  checked.value = false
   returnForm.value = { return_time: '', end_mileage: null, return_remark: '', abnormal_flag: false, abnormal_description: '' }
   returnDialogVisible.value = true
 }
@@ -395,7 +414,7 @@ async function submitStart() {
   if (!currentDispatch.value) return
   submitting.value = true
   try {
-    await post(`/vehicle-dispatches/${currentDispatch.value.id}/start`, startForm.value)
+    await post(`/vehicle-dispatches/${currentDispatch.value.id}/start`, { ...startForm.value, ...tripCheck(currentDispatch.value) })
     ElMessage.success('出车成功')
     startDialogVisible.value = false
     loadDispatches()
@@ -423,9 +442,13 @@ async function submitArrive() {
 
 async function submitReturn() {
   if (!currentDispatch.value) return
+  if (returnForm.value.abnormal_flag && !returnForm.value.abnormal_description.trim()) {
+    ElMessage.warning('请填写车辆异常情况')
+    return
+  }
   submitting.value = true
   try {
-    await post(`/vehicle-dispatches/${currentDispatch.value.id}/return`, returnForm.value)
+    await post(`/vehicle-dispatches/${currentDispatch.value.id}/return`, { ...returnForm.value, ...tripCheck(currentDispatch.value) })
     ElMessage.success('收车成功')
     returnDialogVisible.value = false
     loadDispatches()

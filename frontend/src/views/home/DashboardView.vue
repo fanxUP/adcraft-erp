@@ -1,4 +1,15 @@
 <template>
+  <nav v-if="shortcuts.length" class="daily-actions" aria-label="岗位快捷办理">
+    <strong>快捷办理</strong>
+    <el-button v-for="link in shortcuts" :key="link.name" type="primary" plain
+      @click="router.push({ name: link.name, query: link.query })">{{ link.text }}</el-button>
+  </nav>
+  <el-collapse v-if="reviewInbox.length && authStore.can('order:read')">
+    <el-collapse-item :title="'我参与的未结复核（'+reviewInbox.length+'）'">
+      <el-button v-for="r in reviewInbox" :key="r.id" link type="primary"
+        @click="router.push('/orders/'+r.order_id+'?tab=reviews&review_id='+r.id)">{{ r.doc_no }} · {{ r.item_name }} · {{ r.status }} #{{ r.id.slice(0,8) }}</el-button>
+    </el-collapse-item>
+  </el-collapse>
   <div v-if="authStore.can('dashboard:read')" class="page" v-loading="loading">
     <el-alert v-if="dashboardError" :title="dashboardError" type="error" :closable="false" show-icon />
     <h1 style="margin: 0 0 24px; color: var(--ad-text)">经营驾驶舱</h1>
@@ -163,7 +174,9 @@
           <div v-if="!data.customer_debt_ranking?.length" style="text-align: center; padding: 20px; color: var(--ad-text-secondary)">暂无欠款</div>
           <div v-for="(item, idx) in data.customer_debt_ranking" :key="item.customer_id" class="debt-row">
             <span class="debt-rank">{{ idx + 1 }}</span>
-            <span class="debt-name">{{ item.customer_name }}</span>
+            <el-button v-if="authStore.can('payment:read') && item.customer_id" link type="primary" class="debt-name"
+              @click="router.push({ name: 'ReceivablesView', query: { debt_customer: item.customer_id } })">{{ item.customer_name }}</el-button>
+            <span v-else class="debt-name">{{ item.customer_name }}</span>
             <span class="debt-amount">¥ {{ item.debt_amount?.toFixed(2) }}</span>
           </div>
         </el-card>
@@ -180,6 +193,12 @@
 </template>
 
 <script setup lang="ts">
+import { get as fetchReviewData } from '@/api'
+import { ref as reviewRef, onMounted as onReviewMount } from 'vue'
+const reviewInbox = reviewRef<{id:string; order_id:string; doc_no:string; item_name:string; status:string}[]>([])
+onReviewMount(async () => {
+  if (authStore.can('order:read')) reviewInbox.value = await fetchReviewData<typeof reviewInbox.value>('/order-reviews/')
+})
 import { ref, reactive, computed, onMounted } from 'vue'
 import { ArrowRight } from '@element-plus/icons-vue'
 import { getDashboard, getTaskCompletionSummary } from '@/api/payments'
@@ -192,10 +211,19 @@ import type {
   TaskCompletionType,
 } from '@/types/api'
 import ProjectBoard from '@/components/ui/ProjectBoard.vue'
+import { canAccessRoute } from '@/config/access'
 import { useAuthStore } from '@/stores/auth'
 import { useRouter } from 'vue-router'
 
 const authStore = useAuthStore()
+const shortcuts = computed(() => [
+  { name: 'OrderCreate', text: '直接建单' },
+  { name: 'VehicleUseRequestList', text: '待派车', query: { status: 'approved' }, permission: 'vehicle:update' },
+  { name: 'OutsourceTaskList', text: '待处理外协', query: { status: 'pending' } },
+  { name: 'ReceivablesView', text: '待关联到账', query: { section: 'payments', status: 'unlinked' }, permission: 'company_account:ledger_read' },
+  { name: 'InventoryList', text: '库存查询' },
+].filter(link => (!link.permission || authStore.can(link.permission))
+  && canAccessRoute(link.name, authStore.roles, [], authStore.permissions)))
 const canViewFinancial = computed(() => authStore.can('report:view_financial'))
 const canViewPricedOrders = computed(() => (
   authStore.canAll(['order:read', 'order:view_price'])
@@ -294,6 +322,8 @@ onMounted(() => {
 </script>
 
 <style scoped>
+.daily-actions { display: flex; align-items: center; flex-wrap: wrap; gap: 10px; margin-bottom: 16px; }
+.daily-actions .el-button { margin: 0; }
 .page { padding: 0; }
 .board { display: flex; gap: 12px; overflow-x: auto; min-height: 40vh; }
 .board-column { flex: 1; min-width: 200px; background: var(--ad-card); border: 1px solid var(--ad-border); border-radius: 6px; display: flex; flex-direction: column; }

@@ -239,7 +239,7 @@ export interface AerialSafetyCheck {
   checked_at?: string
 }
 
-export type AerialSafetyCheckCreate = Pick<AerialSafetyCheck, 'ledger_id' | 'check_type'> &
+export type AerialSafetyCheckCreate = { expected_assignment?: (string | null)[] } & Pick<AerialSafetyCheck, 'ledger_id' | 'check_type'> &
   Partial<Omit<AerialSafetyCheck, 'id' | 'checked_at'>>
 
 export interface AerialAttachment {

@@ -146,8 +146,8 @@
               <el-button v-if="canChangeTaskStatus && row.status === 'pending'" text type="primary" @click="handleUpdateStatus(row as OutsourceTaskResponse, 'in_progress')">开始</el-button>
               <el-button v-if="canChangeTaskStatus && row.status === 'in_progress'" text type="success" @click="handleUpdateStatus(row as OutsourceTaskResponse, 'completed')">完成</el-button>
               <el-button v-if="canCreatePayment && row.unpaid_amount > 0 && row.status !== 'cancelled' && row.status !== 'settled'" text type="warning" @click="handlePay(row as OutsourceTaskResponse)">付款</el-button>
-              <el-button v-if="canChangeTaskStatus && row.status === 'completed'" text type="warning" @click="handleRevert(row as OutsourceTaskResponse)">退回</el-button>
-              <el-button v-if="canChangeTaskStatus && !['completed', 'settled', 'cancelled'].includes(row.status)" text type="danger" @click="handleCancel(row as OutsourceTaskResponse)">取消</el-button>
+              <el-button v-if="canChangeTaskStatus && row.status === 'completed'" :disabled="row.capabilities?.revert?.allowed === false" :title="row.capabilities?.revert?.disabled_reason" text type="warning" @click="handleRevert(row as OutsourceTaskResponse)">退回</el-button>
+              <el-button v-if="canChangeTaskStatus && !['completed', 'settled', 'cancelled'].includes(row.status)" :disabled="row.capabilities?.cancel?.allowed === false" :title="row.capabilities?.cancel?.disabled_reason" text type="danger" @click="handleCancel(row as OutsourceTaskResponse)">取消</el-button>
               <el-button v-if="canDeleteTask" text type="danger" @click="handleDelete(row as OutsourceTaskResponse)">删除</el-button>
             </template>
           </el-table-column>
@@ -766,10 +766,11 @@ async function handleCancel(row: OutsourceTaskResponse) {
 
 async function handleRevert(row: OutsourceTaskResponse) {
   try {
-    await ElMessageBox.confirm(`确认退回外协任务「${row.task_no}」为进行中？`, '确认', {
+    const { value } = await ElMessageBox.prompt(`退回「${row.task_no}」后将重新进入进行中`, '退回返工', {
+      inputPlaceholder: '填写返工原因', inputValidator: v => !!v?.trim() && v.length <= 500 || '请输入 1 至 500 字原因',
       confirmButtonText: '确认退回', cancelButtonText: '取消', type: 'warning',
     })
-    await revertOutsourceTask(row.id)
+    await revertOutsourceTask(row.id, value.trim())
     ElMessage.success('外协任务已退回为进行中')
     await refreshData()
   } catch { /* ignore */ }
@@ -805,6 +806,7 @@ async function handleDelete(row: OutsourceTaskResponse) {
 }
 
 onMounted(() => {
+  if (route.query.status === 'pending') statusFilter.value = 'pending'
   const requestedTaskType = route.query.task_type
   if (requestedTaskType === 'design' || requestedTaskType === 'production' || requestedTaskType === 'installation') {
     activeTaskType.value = requestedTaskType

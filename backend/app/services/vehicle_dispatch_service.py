@@ -5,7 +5,9 @@ from sqlalchemy import and_, func, or_, select
 
 from app.services.vehicle_people import check_dispatch
 from app.models.attendance import AttendanceBusinessSource
+from app.models.leave import LeaveRequest
 from app.models.vehicle import (
+    Vehicle,
     VehicleDriver,
     VehicleDispatch,
     VehicleTripRecord,
@@ -236,18 +238,84 @@ class VehicleDispatchService(VehicleServiceBase):
 
     async def list_dispatches(self, page=1, page_size=20, keyword=None, status=None, vehicle_id=None, driver_id=None):
         skip = (page - 1) * page_size
-        return await self.repo.list_dispatches(skip, page_size, keyword, status, vehicle_id, driver_id)
+        rows, total = await self.repo.list_dispatches(skip, page_size, keyword, status, vehicle_id, driver_id)
+        return [self._dispatch_to_dict(row) for row in rows], total
 
     async def get_dispatch(self, dispatch_id: UUID) -> dict | None:
         d = await self.repo.get_dispatch_by_id(dispatch_id)
         if not d:
             return None
-        return self._dispatch_to_dict(d)
+        detail = self._dispatch_to_dict(d)
+        trip = await self.repo.get_trip_by_dispatch_id(d.id)
+        detail.update(
+            trip_no=trip.trip_no if trip else None,
+            start_time=detail["actual_start_time"], return_time=detail["actual_return_time"],
+            distance_km=detail["actual_distance_km"],
+            start_remark=trip.start_remark if trip else None,
+            return_remark=trip.return_remark if trip else None,
+        )
+        return detail
+
+    @staticmethod
+    def _check_trip_snapshot(d, data):
+        if "checked" not in data:
+            return  # Older integrations do not submit a checklist.
+        if not data["checked"]:
+            raise ValueError("请先完成车辆检查")
+        if d.vehicle_id != data.get("expected_vehicle_id") or d.driver_id != data.get("expected_driver_id"):
+            raise ValueError("车辆或司机已变更，请刷新并重新检查")
+
+    async def _dispatch_resources(self, vehicle_id, driver_id, start, end, current=None, starting=False):
+        start = datetime.fromisoformat(start) if isinstance(start, str) else start
+        end = datetime.fromisoformat(end) if isinstance(end, str) else end
+        if start and end and end <= start and not starting:
+            raise ValueError("计划返回时间须晚于出车时间")
+        day = (start or _utc_now()).date()
+        last = max(day, end.date()) if end else day
+        ids = {vehicle_id}
+        if current:
+            ids.add(current.vehicle_id)
+        vehicles = {v.id: v for v in await self.db.scalars(
+            select(Vehicle).where(Vehicle.id.in_(ids), Vehicle.deleted_at.is_(None))
+            .order_by(Vehicle.id).with_for_update().execution_options(populate_existing=True))}
+        vehicle = vehicles.get(vehicle_id)
+        same = current and current.vehicle_id == vehicle_id
+        if not vehicle or vehicle.status not in (("assigned", "available") if same else ("available",)):
+            raise ValueError("车辆不存在或当前不可派车")
+        for expiry, label in ((vehicle.inspection_expire_date, "年检"), (vehicle.insurance_expire_date, "保险")):
+            if expiry and expiry.date() < last:
+                raise ValueError(f"车辆{label}有效期未覆盖本次用车")
+        if driver_id:
+            driver = await self.db.get(VehicleDriver, UUID(str(driver_id)), with_for_update=True, populate_existing=True)
+            await check_dispatch(self.db, VehicleDriver, driver_id, start)
+            if driver.license_expire_date and driver.license_expire_date.date() < last:
+                raise ValueError("驾驶证有效期未覆盖本次用车")
+            if driver.hr_employee_id and await self.db.scalar(select(LeaveRequest.id).where(
+                LeaveRequest.employee_id == driver.hr_employee_id, LeaveRequest.status == "approved",
+                LeaveRequest.start_date <= last, LeaveRequest.end_date >= day).limit(1)):
+                raise ValueError("司机用车期间有已批准的请假记录")
+        resource = VehicleDispatch.vehicle_id == vehicle_id
+        if driver_id:
+            resource = or_(resource, VehicleDispatch.driver_id == UUID(str(driver_id)))
+        conflict = select(VehicleDispatch.id).where(resource, VehicleDispatch.status.in_(
+            ("assigned", "started", "arrived", "completed")))
+        if current:
+            conflict = conflict.where(VehicleDispatch.id != current.id)
+        if start and end and start < end:
+            overlap = or_(VehicleDispatch.planned_start_time.is_(None),
+                          VehicleDispatch.planned_return_time.is_(None),
+                          and_(VehicleDispatch.planned_start_time < end, VehicleDispatch.planned_return_time > start))
+            if starting:
+                overlap = or_(overlap, VehicleDispatch.status != "assigned")
+            conflict = conflict.where(overlap)
+        if await self.db.scalar(conflict.limit(1)):
+            raise ValueError("车辆或司机已有冲突的派车安排，请核对用车时间")
+        return vehicle, vehicles.get(current.vehicle_id) if current else None
 
     async def create_dispatch(self, data: dict) -> dict:
         # Validate request exists and is approved
         if data.get("request_id"):
-            req = await self.repo.get_request_by_id(UUID(data["request_id"]))
+            req = await self.db.get(VehicleUseRequest, UUID(data["request_id"]), with_for_update=True, populate_existing=True)
             if not req:
                 raise ValueError("用车申请不存在")
             if req.status != "approved":
@@ -257,40 +325,13 @@ class VehicleDispatchService(VehicleServiceBase):
                 if not data.get(field) and getattr(req, field, None):
                     data[field] = str(getattr(req, field))
             if not data.get("planned_start_time") and req.start_time:
-                data["planned_start_time"] = req.start_time.isoformat()
+                data["planned_start_time"] = req.start_time
             if not data.get("planned_return_time") and req.expected_return_time:
-                data["planned_return_time"] = req.expected_return_time.isoformat()
+                data["planned_return_time"] = req.expected_return_time
 
-        # Validate vehicle
-        vehicle = await self.repo.get_by_id(UUID(data["vehicle_id"]))
-        if not vehicle:
-            raise ValueError("车辆不存在")
-        if vehicle.status not in ("available",):
-            raise ValueError(f"车辆当前状态({vehicle.status})不可派车")
-
-        # Validate driver if provided
-        if data.get("driver_id"):
-            await check_dispatch(self.db, VehicleDriver, data["driver_id"], data.get("planned_start_time"))
-            driver = await self.repo.get_driver_by_id(UUID(data["driver_id"]))
-            if not driver:
-                raise ValueError("司机不存在")
-            if driver.status != "active":
-                raise ValueError(f"司机当前状态({driver.status})不可派车")
-
-        # Check time conflict
-        from datetime import datetime as dt
-        planned_start = data.get("planned_start_time")
-        planned_return = data.get("planned_return_time")
-        if planned_start and planned_return:
-            if isinstance(planned_start, str):
-                planned_start = dt.fromisoformat(planned_start)
-            if isinstance(planned_return, str):
-                planned_return = dt.fromisoformat(planned_return)
-            conflict = await self.repo.check_vehicle_conflict(
-                UUID(data["vehicle_id"]), planned_start, planned_return
-            )
-            if conflict:
-                raise ValueError("该车辆在指定时间段已有派车安排")
+        vehicle, _ = await self._dispatch_resources(
+            UUID(data["vehicle_id"]), data.get("driver_id"), data.get("planned_start_time"),
+            data.get("planned_return_time"))
 
         # Generate dispatch_no
         now = _utc_now()
@@ -342,20 +383,12 @@ class VehicleDispatchService(VehicleServiceBase):
         # Check vehicle conflict if time or vehicle changed
         vehicle_id = UUID(data["vehicle_id"]) if data.get("vehicle_id") else d.vehicle_id
         planned_start = data.get("planned_start_time") or d.planned_start_time
-        await check_dispatch(self.db, VehicleDriver, data.get("driver_id", d.driver_id), planned_start)
         planned_return = data.get("planned_return_time") or d.planned_return_time
-        if planned_start and planned_return:
-            if isinstance(planned_start, str):
-                from datetime import datetime as dt
-                planned_start = dt.fromisoformat(planned_start)
-            if isinstance(planned_return, str):
-                from datetime import datetime as dt
-                planned_return = dt.fromisoformat(planned_return)
-            conflict = await self.repo.check_vehicle_conflict(
-                vehicle_id, planned_start, planned_return, exclude_id=d.id
-            )
-            if conflict:
-                raise ValueError("该车辆在指定时间段已有派车安排")
+        vehicle, previous = await self._dispatch_resources(
+            vehicle_id, data.get("driver_id", d.driver_id), planned_start, planned_return, current=d)
+        if previous and previous.id != vehicle.id and previous.status == "assigned":
+            previous.status = "available"
+        vehicle.status = "assigned"
 
         before = self._dispatch_to_dict(d)
 
@@ -427,7 +460,9 @@ class VehicleDispatchService(VehicleServiceBase):
 
         before = self._dispatch_to_dict(d)
 
-        await check_dispatch(self.db, VehicleDriver, d.driver_id, data.get("start_time"))
+        self._check_trip_snapshot(d, data)
+        await self._dispatch_resources(d.vehicle_id, d.driver_id, data.get("start_time") or _utc_now(),
+                                       d.planned_return_time, current=d, starting=True)
         # 更新派车单实际出车时间
         now = _utc_now()
         d.actual_start_time = data.get("start_time") or now
@@ -448,7 +483,8 @@ class VehicleDispatchService(VehicleServiceBase):
             "start_time": d.actual_start_time,
             "start_mileage": data.get("start_mileage"),
             "start_photo_url": data.get("start_photo_url"),
-            "start_remark": data.get("start_remark"),
+            "start_remark": ("【出车前已检查】" + (data.get("start_remark") or "")
+                                  if data.get("checked") else data.get("start_remark")),
         })
 
         # 更新车辆状态
@@ -488,7 +524,7 @@ class VehicleDispatchService(VehicleServiceBase):
         trip = await self.repo.get_trip_by_dispatch_id(d.id)
         if trip:
             await self.repo.update_trip_record(trip, {
-                "return_remark": data.get("arrive_remark"),
+                "return_remark": "【到达】" + data["arrive_remark"] if data.get("arrive_remark") else None,
             })
 
         await self.db.flush()
@@ -542,6 +578,12 @@ class VehicleDispatchService(VehicleServiceBase):
         if d.status not in ("completed", "arrived", "started"):
             raise ValueError(f"当前状态({d.status})不可收车")
 
+        self._check_trip_snapshot(d, data)
+        if data.get("abnormal_flag") and not (data.get("abnormal_description") or "").strip():
+            raise ValueError("请填写车辆异常情况")
+        returned_at = data.get("return_time") or _utc_now()
+        if getattr(d, "actual_start_time", None) and returned_at < d.actual_start_time:
+            raise ValueError("收车时间不能早于出车时间")
         trip_ids = select(VehicleTripRecord.id).where(VehicleTripRecord.dispatch_id == d.id)
         confirmed_source = await self.db.scalar(
             select(AttendanceBusinessSource.id)
@@ -565,15 +607,15 @@ class VehicleDispatchService(VehicleServiceBase):
 
         before = self._dispatch_to_dict(d)
 
-        now = _utc_now()
-        d.actual_return_time = data.get("return_time") or now
-        d.end_mileage = data.get("end_mileage")
-
-        # 计算实际公里数
-        if d.start_mileage and d.end_mileage:
-            if float(d.end_mileage) < float(d.start_mileage):
+        end_mileage = data.get("end_mileage")
+        if d.start_mileage is not None and end_mileage is not None:
+            distance = float(end_mileage) - float(d.start_mileage)
+            if distance < 0:
                 raise ValueError("收车里程不能小于出车里程")
-            d.actual_distance_km = round(float(d.end_mileage) - float(d.start_mileage), 2)
+            d.actual_distance_km = round(distance, 2)
+
+        d.actual_return_time = returned_at
+        d.end_mileage = end_mileage
 
         # 异常处理
         abnormal = data.get("abnormal_flag", False)
@@ -589,7 +631,10 @@ class VehicleDispatchService(VehicleServiceBase):
                 "end_mileage": data.get("end_mileage"),
                 "distance_km": d.actual_distance_km,
                 "return_photo_url": data.get("return_photo_url"),
-                "return_remark": data.get("return_remark"),
+                "return_remark": "\n".join(filter(None, (
+                    trip.return_remark if isinstance(trip.return_remark, str) else None,
+                    ("【收车后已检查】" if data.get("checked") else "") + (data.get("return_remark") or ""),
+                ))) or None,
                 "abnormal_flag": abnormal,
                 "abnormal_description": data.get("abnormal_description"),
             }
@@ -644,9 +689,9 @@ class VehicleDispatchService(VehicleServiceBase):
             "trip_date": t.trip_date.isoformat() if t.trip_date else None,
             "start_time": t.start_time.isoformat() if t.start_time else None,
             "return_time": t.return_time.isoformat() if t.return_time else None,
-            "start_mileage": float(t.start_mileage) if t.start_mileage else None,
-            "end_mileage": float(t.end_mileage) if t.end_mileage else None,
-            "distance_km": float(t.distance_km) if t.distance_km else None,
+            "start_mileage": float(t.start_mileage) if t.start_mileage is not None else None,
+            "end_mileage": float(t.end_mileage) if t.end_mileage is not None else None,
+            "distance_km": float(t.distance_km) if t.distance_km is not None else None,
             "start_photo_url": t.start_photo_url,
             "return_photo_url": t.return_photo_url,
             "start_remark": t.start_remark,
@@ -678,6 +723,11 @@ class VehicleDispatchService(VehicleServiceBase):
             "planned_return_time": d.planned_return_time.isoformat() if d.planned_return_time else None,
             "actual_start_time": d.actual_start_time.isoformat() if d.actual_start_time else None,
             "actual_return_time": d.actual_return_time.isoformat() if d.actual_return_time else None,
+            "start_mileage": float(d.start_mileage) if d.start_mileage is not None else None,
+            "end_mileage": float(d.end_mileage) if d.end_mileage is not None else None,
+            "actual_distance_km": float(d.actual_distance_km) if d.actual_distance_km is not None else None,
+            "abnormal_flag": d.abnormal_flag,
+            "abnormal_description": d.abnormal_description,
             "status": d.status,
             "remark": d.remark,
             "created_by": str(d.created_by) if d.created_by else None,

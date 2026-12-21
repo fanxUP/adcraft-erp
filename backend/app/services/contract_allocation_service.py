@@ -303,11 +303,25 @@ class ContractAllocationService:
             ],
         }
 
-    async def get_plan(self, contract_id: UUID) -> dict:
-        return self._serialize(await self._load_state(contract_id))
+    @staticmethod
+    def _scope_receipt(state: dict, payment_id: UUID | None) -> dict:
+        if not payment_id:
+            return state
+        target = next((row for row in state["receipts"] if row["payment_id"] == payment_id), None)
+        if not target or not target["editable"]:
+            raise ValueError("该收款不属于当前合同或已锁定，请刷新后核对")
+        # Freeze all amounts outside this receipt, including other editable receipts.
+        orders = [dict(row, fixed_paid_amount=row["paid_amount"] - target["current"].get(row["id"], ZERO))
+                  for row in state["orders"]]
+        revision = sha256(f'{state["revision"]}:{payment_id}'.encode()).hexdigest()
+        return dict(state, orders=orders, receipts=[target], revision=revision)
+
+    async def get_plan(self, contract_id: UUID, payment_id: UUID | None = None) -> dict:
+        return self._serialize(self._scope_receipt(await self._load_state(contract_id), payment_id))
 
     async def adjust(self, contract_id: UUID, data: dict, user_id: UUID) -> dict:
-        state = await self._load_state(contract_id, lock=True)
+        payment_id = data.get("payment_id")
+        state = self._scope_receipt(await self._load_state(contract_id, lock=True), payment_id)
         if data["expected_revision"] != state["revision"]:
             raise AllocationRevisionConflict("合同收款分配已被其他操作更新，请刷新后重试")
 
@@ -466,7 +480,7 @@ class ContractAllocationService:
         await self.db.flush()
         await StatementService(self.db).refresh_drafts_for_customer(contract.customer_id)
 
-        updated = await self._load_state(contract_id)
+        updated = self._scope_receipt(await self._load_state(contract_id), payment_id)
         before = {
             "revision": state["revision"],
             "orders": [

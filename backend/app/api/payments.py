@@ -242,11 +242,12 @@ async def unlink_bank_receipt(
 @pay_router.get("/contracts/{contract_id}/allocation-adjustments")
 async def get_contract_allocation_adjustment(
     contract_id: UUID,
+    payment_id: UUID | None = None,
     db: AsyncSession = Depends(get_db),
     current_user: User = Depends(require_all_permissions(PERM_PAYMENT_READ, PERM_REPORT_VIEW_FINANCIAL)),
 ):
     try:
-        plan = await ContractAllocationService(db).get_plan(contract_id)
+        plan = await ContractAllocationService(db).get_plan(contract_id, payment_id)
     except ValueError as exc:
         raise HTTPException(422, str(exc)) from exc
     return success(plan)

@@ -1,7 +1,7 @@
 <template>
   <AppPage>
     <PageHeader title="派车管理" description="统一查看派车计划、车辆司机安排和出车状态。">
-      <template #actions><el-button @click="handleCreate" type="primary">新建派车</el-button></template>
+      <template #actions><el-button v-if="canDispatch" @click="handleCreate" type="primary">新建派车</el-button></template>
     </PageHeader>
 
     <PageToolbar aria-label="派车筛选">
@@ -35,8 +35,8 @@
       <el-table-column label="操作" width="200" fixed="right">
         <template #default="{ row }">
           <el-button text type="primary" @click="handleView(row)">查看</el-button>
-          <el-button v-if="row.status === 'assigned'" text type="primary" @click="handleEdit(row)">编辑</el-button>
-          <el-button v-if="row.status === 'assigned'" text type="danger" @click="handleCancel(row)">取消派车</el-button>
+          <el-button v-if="canDispatch && row.status === 'assigned'" text type="primary" @click="handleEdit(row)">编辑</el-button>
+          <el-button v-if="canDispatch && row.status === 'assigned'" text type="danger" @click="handleCancel(row)">取消派车</el-button>
         </template>
       </el-table-column>
       </el-table>
@@ -147,7 +147,9 @@ import {
   type VehicleDispatchResponse,
   type VehicleDispatchCreateData,
 } from '@/api/vehicleDispatches'
-import { getVehicleUseRequests, type VehicleUseRequestResponse } from '@/api/vehicleUseRequests'
+import { useRoute, useRouter } from 'vue-router'
+import { useAuthStore } from '@/stores/auth'
+import { getVehicleUseRequest, getVehicleUseRequests, type VehicleUseRequestResponse } from '@/api/vehicleUseRequests'
 import { AppPage, DataTableShell, PageHeader, PageToolbar, StatePanel } from '@/components/ui'
 
 const list = ref<VehicleDispatchResponse[]>([])
@@ -219,19 +221,26 @@ const form = reactive<VehicleDispatchCreateData>({
 const detailVisible = ref(false)
 const detail = ref<VehicleDispatchResponse | null>(null)
 
+const route = useRoute()
+const router = useRouter()
+const auth = useAuthStore()
+const canDispatch = computed(() => auth.can('vehicle:update'))
 const approvedRequests = ref<VehicleUseRequestResponse[]>([])
 const availableVehicles = ref<{ id: string; vehicle_name: string; plate_number: string }[]>([])
 const availableDrivers = ref<{ id: string; driver_name: string; phone: string }[]>([])
 
-async function fetchDropdownData() {
+async function fetchDropdownData(source?: VehicleUseRequestResponse) {
   try {
     const reqRes = await getVehicleUseRequests({ status: 'approved', page_size: 100 })
     approvedRequests.value = reqRes.items || []
+    if (source && !approvedRequests.value.some(r => r.id === source.id)) approvedRequests.value.unshift(source)
     const vehRes = await getAvailableVehicles()
     availableVehicles.value = vehRes || []
     const drvRes = await getAvailableDrivers()
     availableDrivers.value = drvRes || []
-  } catch {}
+  } catch {
+    ElMessage.error('派车选项加载失败，请关闭后重试')
+  }
 }
 
 function onRequestChange(requestId: string) {
@@ -317,6 +326,7 @@ async function handleView(row: VehicleDispatchResponse) {
 }
 
 async function handleSave() {
+  if (saving.value || !canDispatch.value) return
   if (!form.vehicle_id) {
     ElMessage.warning('请选择车辆')
     return
@@ -348,7 +358,31 @@ async function handleCancel(row: VehicleDispatchResponse) {
   } catch {}
 }
 
-onMounted(fetchData)
+onMounted(async () => {
+  void fetchData()
+  const id = route.query.request_id
+  if (!canDispatch.value || typeof id !== 'string' || !id) return
+  const query = { ...route.query }
+  delete query.request_id
+  await router.replace({ query })
+  try {
+    const source = await getVehicleUseRequest(id)
+    if (source.status !== 'approved') {
+      ElMessage.warning('申请已失效或已派车，请核对最新状态')
+      return
+    }
+    if (dialogVisible.value) return
+    resetForm()
+    approvedRequests.value = [source]
+    form.request_id = source.id
+    onRequestChange(source.id)
+    dialogTitle.value = '派车 · ' + source.request_no
+    dialogVisible.value = true
+    await fetchDropdownData(source)
+  } catch {
+    ElMessage.error('无法读取用车申请，请返回申请列表核对')
+  }
+})
 </script>
 
 <style scoped>

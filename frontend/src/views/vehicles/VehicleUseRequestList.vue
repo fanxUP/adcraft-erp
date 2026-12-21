@@ -37,6 +37,8 @@
           <el-button v-if="canUpdate && (row.status === 'draft' || row.status === 'rejected')" text type="success" @click="handleSubmit(row)">提交</el-button>
           <el-button v-if="canUpdate && row.status === 'pending'" text type="success" @click="handleApprove(row)">通过</el-button>
           <el-button v-if="canUpdate && row.status === 'pending'" text type="warning" @click="handleReject(row)">驳回</el-button>
+          <el-button v-if="canDispatch && row.status === 'approved'" text type="primary"
+            @click="router.push({ name: 'VehicleDispatchList', query: { request_id: row.id } })">立即派车</el-button>
           <el-button v-if="canUpdate && !['cancelled', 'completed', 'dispatched'].includes(row.status)" text type="danger" @click="handleCancel(row)">取消</el-button>
         </template>
       </el-table-column>
@@ -92,7 +94,8 @@
       </el-form>
       <template #footer>
         <el-button @click="dialogVisible = false">取消</el-button>
-        <el-button @click="handleSave" :loading="saving" type="primary">保存草稿</el-button>
+        <el-button @click="handleSave(false)" :disabled="saving">保存草稿</el-button>
+        <el-button v-if="canUpdate" @click="handleSave(true)" :loading="saving" type="primary">保存并提交</el-button>
       </template>
     </el-dialog>
 
@@ -134,6 +137,7 @@
 </template>
 
 <script setup lang="ts">
+import { useRoute, useRouter } from 'vue-router'
 import { useAuthStore } from '@/stores/auth'
 import { formatDateTime } from '@/utils/datetime'
 import { ref, reactive, computed, onMounted } from 'vue'
@@ -152,7 +156,10 @@ import {
 } from '@/api/vehicleUseRequests'
 import { AppPage, DataTableShell, PageHeader, PageToolbar, StatePanel } from '@/components/ui'
 
+const router = useRouter()
+const route = useRoute()
 const authStore = useAuthStore()
+const canDispatch = computed(() => authStore.canAll(['vehicle:update', 'vehicle:read', 'resource_center:read']))
 const canUpdate = computed(() => authStore.can('vehicle:update'))
 const list = ref<VehicleUseRequestResponse[]>([])
 const total = ref(0)
@@ -166,7 +173,7 @@ const tableState = computed(() => loadError.value ? 'error' as const : loading.v
 
 const filters = reactive({
   keyword: '',
-  status: '',
+  status: route.query.status === 'approved' ? 'approved' : '',
 })
 
 const statusOptions = [
@@ -285,22 +292,27 @@ async function handleView(row: VehicleUseRequestResponse) {
   }
 }
 
-async function handleSave() {
+async function handleSave(submit: boolean) {
+  if (saving.value) return
   if (!form.reason) {
     ElMessage.warning('请填写用车原因')
     return
   }
   saving.value = true
   try {
-    if (editingId.value) {
-      await updateVehicleUseRequest(editingId.value, form)
-      ElMessage.success('更新成功')
-    } else {
-      await createVehicleUseRequest(form)
-      ElMessage.success('创建成功')
-    }
+    const saved = editingId.value
+      ? await updateVehicleUseRequest(editingId.value, form)
+      : await createVehicleUseRequest(form)
     dialogVisible.value = false
-    fetchData()
+    if (submit) {
+      try {
+        await submitVehicleUseRequest(saved.id)
+        ElMessage.success('已保存并提交审批')
+      } catch {
+        ElMessage.warning('申请已保存，提交未确认，请在列表核对状态，无需新建')
+      }
+    } else ElMessage.success('草稿已保存')
+    await fetchData()
   } catch {
     ElMessage.error('操作失败')
   } finally {

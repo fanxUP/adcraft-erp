@@ -45,10 +45,13 @@
         </el-row>
 
         <!-- 客户欠款表（可展开） -->
+        <el-alert v-if="focusedCustomer" title="正在查看所选客户的欠款明细" type="info"
+          close-text="查看全部客户" @close="focusedCustomer = ''" />
         <DataTableShell :state="debtTableState" aria-label="客户欠款总览">
           <template #error><StatePanel state="error" action-label="重试" @action="fetchDebts" /></template>
           <el-table
-            :data="debtList"
+            :data="displayDebts"
+            :expand-row-keys="focusedCustomer ? [focusedCustomer] : undefined"
             v-loading="debtLoading"
             stripe
             empty-text="暂无欠款客户"
@@ -261,15 +264,17 @@
             <el-table-column label="状态" width="100">
               <template #default="{ row }">
                 <el-tag v-if="row.status === 'linked'" size="small" type="success">已关联</el-tag>
-                <el-tag v-else-if="row.status === 'review'" size="small" type="warning" title="涉及历史退款或预收转分配">待核对</el-tag>
+                <el-tag v-else-if="row.status === 'review'" size="small" type="warning" title="涉及高空作业匹配、历史退款或预收转分配">待核对</el-tag>
                 <el-tag v-else size="small" type="info">待关联</el-tag>
               </template>
             </el-table-column>
             <el-table-column label="操作" width="190" fixed="right">
               <template #default="{ row }">
                 <el-button v-if="row.status === 'unlinked' && canAssociate" text type="primary" size="small" @click="openAssociation(row)">关联</el-button>
+                <el-button v-if="row.status === 'linked' && row.payment_id && row.contract_id && canAdjustAllocation"
+                  text type="primary" size="small" @click="openAllocationAdjustment({id:row.contract_id, contract_no:row.contract_no},row.payment_id)">按此流水核销</el-button>
                 <el-button v-if="row.status === 'linked' && canUnlink" text type="danger" size="small" :disabled="saving" @click="handleUnlink(row)">取消关联</el-button>
-                <el-button v-if="canMatchAerialReceipt" text type="warning" size="small" @click="openAerialReceiptMatch(row.id)">匹配高空作业</el-button>
+                <el-button v-if="canMatchAerialReceipt && row.status !== 'linked'" text type="warning" size="small" @click="openAerialReceiptMatch(row.id)">匹配高空作业</el-button>
               </template>
             </el-table-column>
           </el-table>
@@ -352,7 +357,9 @@
       </template>
       <template #footer>
         <el-button :disabled="saving" @click="showDialog = false">取消</el-button>
-        <el-button type="primary" :disabled="!selectedContract || !!associationError" :loading="saving" @click="confirmAssociation">确认关联</el-button>
+        <el-button type="primary" :disabled="!selectedContract || !!associationError" :loading="saving" @click="confirmAssociation()">确认关联</el-button>
+        <el-button v-if="canAdjustAllocation" :disabled="!selectedContract || !!associationError" :loading="saving"
+          @click="confirmAssociation(true)">关联并按此流水核销</el-button>
       </template>
     </el-dialog>
 
@@ -366,6 +373,7 @@
       <div v-loading="allocationLoading" class="allocation-editor">
         <el-alert v-if="allocationRequestError && !allocationPlan" :title="allocationRequestError" type="error" :closable="false" />
         <template v-if="allocationPlan">
+          <el-alert v-if="scopedPayment" title="仅调整所选流水。订单已收为累计金额，合同预收栏只填写这笔流水的剩余预收。" :closable="false" />
           <el-alert
             title="调整只改变合同内收款归属，到账金额、收款日期和银行台账流水保持不变。"
             description="保存会追加分配变更记录；按现有资金安全规则，调整后的收款不能直接作废或解除关联。若合同关联本身错误，请先解除关联并重新关联合同。"
@@ -581,6 +589,10 @@ const activeTab = ref('debt')
 const debtLoading = ref(false)
 const debtError = ref(false)
 const debtList = ref<CustomerDebtItem[]>([])
+const focusedCustomer = ref('')
+const displayDebts = computed(() => focusedCustomer.value
+  ? debtList.value.filter(row => row.customer_id === focusedCustomer.value)
+  : debtList.value)
 const debtTableState = computed(() => {
   if (debtError.value) return 'error' as const
   if (debtLoading.value) return 'loading' as const
@@ -613,6 +625,7 @@ const filters = reactive({
   period: null as [string, string] | null,
 })
 const associationOrder = ref('')
+let guidedEntry = ''
 const paymentLoading = ref(false)
 const paymentError = ref(false)
 const bankReceipts = ref<BankReceipt[]>([])
@@ -656,6 +669,11 @@ async function fetchPayments() {
       })
       if (sequence !== requestSequence) return
       bankReceipts.value = result.items
+      if (guidedEntry && guidedEntry === filters.entry) {
+        const entry = result.items.find(row => row.id === guidedEntry)
+        guidedEntry = ''
+        if (entry?.status === 'unlinked' && canAssociate.value && !showDialog.value) openAssociation(entry)
+      }
       payTotal.value = result.total
     } else {
       const result = await getPayments({
@@ -690,9 +708,17 @@ function clearFilters() {
 }
 
 function applyRoute() {
+  focusedCustomer.value = typeof route.query.debt_customer === 'string' ? route.query.debt_customer : ''
+  if (focusedCustomer.value && auth.can('report:view_financial')) activeTab.value = 'debt'
+  if (route.query.status === 'unlinked' && canReadBank.value) {
+    receiptView.value = 'bank'
+    filters.status = 'unlinked'
+  }
   const orderId = typeof route.query.order_id === 'string' ? route.query.order_id : ''
   associationOrder.value = typeof route.query.associate_order_id === 'string' ? route.query.associate_order_id : ''
   filters.entry = typeof route.query.bank_entry_id === 'string' ? route.query.bank_entry_id : ''
+  guidedEntry = route.query.action === 'associate' ? filters.entry : ''
+  if (guidedEntry && canReadBank.value) receiptView.value = 'bank'
   filters.order = orderId
   if (route.query.section === 'payments' || orderId || associationOrder.value || filters.entry) {
     activeTab.value = 'payments'
@@ -759,7 +785,8 @@ const allocationRequestError = ref('')
 const allocationPaidDraft = reactive<Record<string, number>>({})
 const allocationUnallocatedDraft = ref(0)
 const allocationReceiptsExpanded = ref<string[]>([])
-const allocationDialogTitle = computed(() => `调整合同收款分配 · ${allocationContractNo.value || ''}`)
+const scopedPayment = ref<string>()
+const allocationDialogTitle = computed(() => scopedPayment.value ? '按此流水核销 · '+(allocationPlan.value?.payments[0]?.payment_no || allocationContractNo.value) : `调整合同收款分配 · ${allocationContractNo.value || ''}`)
 const editableAllocationPayments = computed(() => allocationPlan.value?.payments.filter(payment => payment.editable) || [])
 
 function cents(value: string | number | null | undefined) {
@@ -886,8 +913,9 @@ function paymentAllocationSummary(payment: ContractAllocationPlanPayment) {
   return `${assigned}${outside}`
 }
 
-async function openAllocationAdjustment(contract: ContractOption) {
-  if (!canAdjustAllocation.value) return
+async function openAllocationAdjustment(contract: Pick<ContractOption,'id'|'contract_no'>, paymentId?:string) {
+  if (!canAdjustAllocation.value || allocationLoading.value || allocationSaving.value) return
+  scopedPayment.value = paymentId
   allocationContractId.value = contract.id
   allocationContractNo.value = contract.contract_no
   allocationDialogVisible.value = true
@@ -897,7 +925,7 @@ async function openAllocationAdjustment(contract: ContractOption) {
   allocationReason.value = ''
   allocationReceiptsExpanded.value = []
   try {
-    const plan = await getContractAllocationPlan(contract.id)
+    const plan = await getContractAllocationPlan(contract.id, paymentId)
     allocationPlan.value = plan
     initializeAllocationDraft(plan)
   } catch (error) {
@@ -926,7 +954,7 @@ async function reloadAllocationPlan() {
   }
   allocationLoading.value = true
   try {
-    const plan = await getContractAllocationPlan(allocationContractId.value)
+    const plan = await getContractAllocationPlan(allocationContractId.value, scopedPayment.value)
     allocationPlan.value = plan
     initializeAllocationDraft(plan)
     allocationReason.value = ''
@@ -943,7 +971,7 @@ async function saveAllocationAdjustment() {
   if (!plan || !canSaveAllocation.value) return
   try {
     await ElMessageBox.confirm(
-      '系统将按调整后的订单已收金额和合同预收金额，依收款日期重新分配合同内收款。实际到账金额、收款日期和银行流水不变，是否确认？',
+      scopedPayment.value ? '只调整当前这笔收款，其他收款分配不变。确认核销？' : '系统将按调整后的订单已收金额和合同预收金额，依收款日期重新分配合同内收款。实际到账金额、收款日期和银行流水不变，是否确认？',
       '确认调整收款分配',
       { confirmButtonText: '确认调整', cancelButtonText: '返回检查', type: 'warning', distinguishCancelAndClose: true },
     )
@@ -954,6 +982,7 @@ async function saveAllocationAdjustment() {
   allocationRequestError.value = ''
   try {
     const updated = await adjustContractAllocationPlan(plan.contract.id, {
+      payment_id: scopedPayment.value,
       expected_revision: plan.revision,
       reason: allocationReason.value.trim(),
       orders: plan.orders.map(order => ({
@@ -1014,18 +1043,20 @@ function openAssociation(row: BankReceipt) {
   if (debtError.value || !contractOptions.value.length) void fetchDebts()
 }
 
-async function confirmAssociation() {
+async function confirmAssociation(adjust = false) {
+  const contract = selectedContract.value
   const entry = selectedReceipt.value
   if (!entry || !selectedContract.value || associationError.value || saving.value) return
   saving.value = true
   try {
-    await linkBankReceipt(entry.id, {
+    const payment = await linkBankReceipt(entry.id, {
       contract_id: form.contract, order_id: form.order || undefined,
       expected_amount: entry.amount, expected_date: entry.entry_date,
     })
     ElMessage.success('已关联合同')
     showDialog.value = false
     await Promise.all([fetchDebts(), fetchPayments()])
+    if (adjust && payment.id && contract && canAdjustAllocation.value) await openAllocationAdjustment(contract, payment.id)
   } catch (error) {
     if (!error || typeof error !== 'object' || !('status' in error)) {
       ElMessage.error(getErrorMessage(error, '关联合同失败'))
@@ -1069,7 +1100,7 @@ onMounted(() => {
   }
   applyRoute()
 })
-watch(() => [route.query.section, route.query.order_id, route.query.associate_order_id, route.query.bank_entry_id], applyRoute)
+watch(() => [route.query.status, route.query.debt_customer, route.query.section, route.query.order_id, route.query.associate_order_id, route.query.bank_entry_id], applyRoute)
 </script>
 
 <style scoped>

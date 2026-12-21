@@ -70,7 +70,12 @@
         compact
       />
 
-      <TaskActivityCard ref="activityCardRef" task-type="design" :task-id="task.id" :refresh-key="refreshVersion" />
+      <TaskActivityCard ref="activityCardRef" task-type="design" :task-id="task.id" :refresh-key="refreshVersion">
+        <template #review>
+          <el-button v-if="task.review_required && authStore.hasPermission('design_task:change_status')"
+            type="warning" size="small" :loading="acknowledgingReview" @click="handleAcknowledgeReview">确认已复核</el-button>
+        </template>
+      </TaskActivityCard>
 
       <div v-if="authStore.can('design_task:delete')" class="task-danger-actions">
         <el-button text type="danger" @click="deleteVisible = true">删除此任务</el-button>
@@ -113,6 +118,9 @@ const deleteVisible = ref(false)
 const loadError = ref('')
 const refreshVersion = ref(0)
 const activityCardRef = ref<{ showOrderChanges: () => void } | null>(null)
+watch(activityCardRef, card => {
+  if (card && route.query.action === 'review' && task.value?.review_required) card.showOrderChanges()
+}, { flush: 'post' })
 const completionSuccessKey = ref(0)
 let fetchVersion = 0
 const acknowledgingReview = ref(false)

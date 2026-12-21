@@ -71,10 +71,11 @@
       <el-table-column prop="name" label="驾驶员" width="110" show-overflow-tooltip sortable="custom" />
       <el-table-column prop="customer_name" label="客户名称" width="150" show-overflow-tooltip sortable="custom" />
       <el-table-column prop="contact_phone" label="联系电话" width="116" show-overflow-tooltip sortable="custom" />
-      <el-table-column label="操作" width="270" align="center" fixed="right">
+      <el-table-column label="操作" width="315" align="center" fixed="right">
         <template #default="{ row }">
           <el-button v-if="canMatchAerialReceipt" link type="warning" size="small" @click="openReceiptMatch(row)">关联收入</el-button>
           <el-button link type="success" size="small" @click="handleSettle(row)">结算</el-button>
+          <el-button link size="small" @click="$router.push({ name: 'AerialSafetyCheckList', query: { ledger: row.id } })">安检</el-button>
           <el-button link type="primary" size="small" @click="handleDetail(row)">详情</el-button>
           <el-button v-if="auth.can('aerial:update')" link type="primary" size="small" @click="handleEdit(row)">编辑</el-button>
           <el-button v-if="auth.can('aerial:delete')" link type="danger" size="small" @click="handleDelete(row)">删除</el-button>

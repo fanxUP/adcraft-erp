@@ -28,3 +28,12 @@ export function stockIn(data: { item_id: string; quantity: number; unit_cost?: n
 export function stockOut(data: { item_id: string; quantity: number; remark?: string }) {
   return post<InventoryItemResponse>('/inventory/stock-out', data)
 }
+
+export function issueProductionMaterials(taskId: string, data: {
+  request_id: string
+  order_item_id: string
+  materials: Array<{ item_id: string; quantity: number }>
+  remark: string
+}) {
+  return post<{ count: number }>(`/inventory/production/${taskId}/issue`, data)
+}

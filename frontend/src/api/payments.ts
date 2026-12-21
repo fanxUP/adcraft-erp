@@ -98,11 +98,12 @@ export interface ContractAllocationPlan {
   payments: ContractAllocationPlanPayment[]
 }
 
-export function getContractAllocationPlan(contractId: string) {
-  return get<ContractAllocationPlan>(`/payments/contracts/${contractId}/allocation-adjustments`)
+export function getContractAllocationPlan(contractId: string, paymentId?: string) {
+  return get<ContractAllocationPlan>(`/payments/contracts/${contractId}/allocation-adjustments`, { params: { payment_id: paymentId } })
 }
 
 export function adjustContractAllocationPlan(contractId: string, data: {
+  payment_id?: string
   expected_revision: string
   reason: string
   orders: Array<{ order_id: string; paid_amount: string }>

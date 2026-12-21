@@ -1461,3 +1461,12 @@ async def test_list_tasks_passes_task_type_filter(service):
     assert total == 0
     args = tr.list_tasks.call_args.args
     assert args[7] == "design"
+
+
+@pytest.mark.asyncio
+async def test_rework_cannot_reverse_partially_paid_task(service):
+    svc, _, tasks, _ = service
+    tasks.get_by_id.return_value = make_mock_outsource_task(status="completed", paid_amount=5)
+    with pytest.raises(ValueError, match="已有付款"):
+        await svc.revert_task(SAMPLE_ORDER_ID)
+    tasks.get_by_id.assert_awaited_once_with(SAMPLE_ORDER_ID, for_update=True)

@@ -22,7 +22,7 @@
         @click="activeTab = tab.value"
       >
         <span class="tab-label">{{ tab.label }}</span>
-        <span class="tab-count" :class="tab.value">{{ statusCounts[tab.value] || 0 }}</span>
+        <span class="tab-count" :class="tab.value">{{ statusCounts[tab.value || 'all'] || 0 }}</span>
       </div>
     </div>
 
@@ -105,7 +105,9 @@
         <div class="info-section">
           <div class="info-row">
             <span class="info-label">项目地址</span>
-            <span class="info-value">{{ currentTask.address || '未填写' }}</span>
+            <a v-if="currentTask.address?.trim()" class="info-value phone-link" target="_blank" rel="noopener noreferrer"
+              :href="'https://uri.amap.com/search?keyword=' + encodeURIComponent(currentTask.address)">{{ currentTask.address }} · 地图</a>
+            <span v-else class="info-value">未填写</span>
           </div>
           <div class="info-row">
             <span class="info-label">联系人</span>
@@ -243,6 +245,7 @@ interface StatusTab {
 
 const statusTabs: StatusTab[] = [
   { value: '', label: '全部', query: 'pending,assigned,in_progress,pending_acceptance' },
+  { value: 'today', label: '今日', query: '' },
   { value: 'pending', label: '待分配', query: 'pending' },
   { value: 'assigned', label: '已分配', query: 'assigned' },
   { value: 'in_progress', label: '安装中', query: 'in_progress' },
@@ -280,6 +283,11 @@ const INST_WORKFLOW: Record<string, string[]> = {
 }
 
 // --- Computed ---
+const todayTasks = computed(() => {
+  const today = new Date().toDateString()
+  return allTasks.value.filter(t => t.scheduled_at && new Date(t.scheduled_at).toDateString() === today)
+    .sort((a, b) => Date.parse(a.scheduled_at!) - Date.parse(b.scheduled_at!))
+})
 const statusCounts = computed(() => {
   const counts: Record<string, number> = { all: allTasks.value.length }
   for (const tab of statusTabs) {
@@ -288,11 +296,13 @@ const statusCounts = computed(() => {
     }
   }
   // Also count completed for completeness even if not shown in tabs
+  counts.today = todayTasks.value.length
   counts.completed = allTasks.value.filter(t => t.status === 'completed').length
   return counts
 })
 
 const filteredTasks = computed(() => {
+  if (activeTab.value === 'today') return todayTasks.value
   if (!activeTab.value) return allTasks.value
   return allTasks.value.filter(t => t.status === activeTab.value)
 })
@@ -336,8 +346,13 @@ async function fetchTasks(isRefresh = false) {
 
   try {
     const query = statusTabs.find(t => t.value === '')!.query
-    const data = await getInstallationTasks({ page_size: 100, status: query })
-    allTasks.value = data.items || []
+    const tasks: InstallationTaskResponse[] = []
+    for (let page = 1; ; page++) {
+      const data = await getInstallationTasks({ page, page_size: 100, status: query })
+      tasks.push(...data.items)
+      if (!data.items.length || tasks.length >= data.total) break
+    }
+    allTasks.value = tasks
   } catch (e: unknown) {
     error.value = getErrorMessage(e, '加载失败，请检查网络后重试')
   } finally {

@@ -23,8 +23,11 @@ class InventoryRepository:
         result = await self.db.execute(q)
         return list(result.scalars().all()), total
 
-    async def get_by_id(self, item_id: UUID) -> InventoryItem | None:
-        result = await self.db.execute(select(InventoryItem).where(InventoryItem.id == item_id))
+    async def get_by_id(self, item_id: UUID, *, lock: bool = False) -> InventoryItem | None:
+        query = select(InventoryItem).where(InventoryItem.id == item_id)
+        if lock:
+            query = query.with_for_update().execution_options(populate_existing=True)
+        result = await self.db.execute(query)
         return result.scalar_one_or_none()
 
     async def create(self, data: dict) -> InventoryItem:

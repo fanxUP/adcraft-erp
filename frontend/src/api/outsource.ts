@@ -111,8 +111,8 @@ export function cancelOutsourceTask(id: string) {
   return post<OutsourceTaskResponse>(`/outsource/tasks/${id}/cancel`)
 }
 
-export function revertOutsourceTask(id: string) {
-  return post<OutsourceTaskResponse>(`/outsource/tasks/${id}/revert`)
+export function revertOutsourceTask(id: string, reason: string) {
+  return post<OutsourceTaskResponse>(`/outsource/tasks/${id}/revert`, { reason })
 }
 
 export function deleteOutsourceTask(id: string) {

@@ -216,7 +216,10 @@ async def link_orders(
     service = ContractService(db, viewer=current_user)
     cid = UUID(contract_id)
     before = await service.get_contract(cid)
-    contract = await service.link_orders_to_contract(cid, data.order_ids)
+    try:
+        contract = await service.link_orders_to_contract(cid, data.order_ids)
+    except ValueError as exc:
+        raise HTTPException(409, str(exc)) from exc
     await log_operation(db, current_user.id, current_user.real_name or current_user.username,
                         OBJ_CONTRACT, cid, ACTION_UPDATE,
                         ip_address=request.client.host if request.client else None,

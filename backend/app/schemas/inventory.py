@@ -63,3 +63,15 @@ class StockRecordResponse(BaseModel):
     remark: str | None = None
     operated_at: str | None = None
     created_at: str | None = None
+
+
+class ProductionIssueLine(BaseModel):
+    item_id: UUID
+    quantity: Decimal = Field(gt=0, max_digits=14, decimal_places=3)
+
+
+class ProductionIssue(BaseModel):
+    request_id: UUID
+    order_item_id: UUID
+    materials: list[ProductionIssueLine] = Field(min_length=1, max_length=50)
+    remark: str = Field(default="", max_length=300)

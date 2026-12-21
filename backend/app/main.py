@@ -58,6 +58,7 @@ from app.api import (
     notifications,
     operation_logs,
     orders,
+    order_reviews,
     outsource,
     payments,
     payables,
@@ -333,6 +334,7 @@ app.include_router(products.mat_router, prefix="/api/v1")
 app.include_router(products.proc_router, prefix="/api/v1")
 app.include_router(quotes.router, prefix="/api/v1")
 app.include_router(orders.router, prefix="/api/v1")
+app.include_router(order_reviews.router, prefix="/api/v1")
 app.include_router(contracts.router, prefix="/api/v1")
 app.include_router(framework_contracts.router, prefix="/api/v1")
 app.include_router(vehicle_people.router, prefix="/api/v1")

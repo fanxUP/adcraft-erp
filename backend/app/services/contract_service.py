@@ -406,11 +406,13 @@ class ContractService:
         from app.services.framework_contract_service import FrameworkContractService
 
         result = await self.db.execute(
-            select(BusinessDocument).where(BusinessDocument.id == order_id)
+            select(BusinessDocument).where(BusinessDocument.id == order_id).with_for_update().execution_options(populate_existing=True)
         )
         order = result.scalar_one_or_none()
         if not order:
             return
+        if contract.customer_id and order.customer_id != contract.customer_id:
+            raise ValueError("订单客户与框架合同不一致")
         fw_service = FrameworkContractService(self.db)
         await fw_service.create_project({
             "contract_id": str(contract.id),
